@@ -1462,9 +1462,9 @@ class PCMCI(PCMCIbase):
         alpha_level : float, optional (default: 0.05)
             Significance level at which the p_matrix is thresholded to 
             get graph.
-        fdr_method : str, optional (default: 'fdr_bh')
+        fdr_method : str, optional (default: 'none')
             Correction method, currently implemented is Benjamini-Hochberg
-            False Discovery Rate method. 
+            False Discovery Rate method ('fdr_bh'). 
 
         Returns
         -------
@@ -1893,9 +1893,9 @@ class PCMCI(PCMCIbase):
         alpha_level : float, optional (default: 0.05)
             Significance level at which the p_matrix is thresholded to 
             get graph.
-        fdr_method : str, optional (default: 'fdr_bh')
+        fdr_method : str, optional (default: 'none')
             Correction method, currently implemented is Benjamini-Hochberg
-            False Discovery Rate method. 
+            False Discovery Rate method ('fdr_bh'). 
 
         Returns
         -------
