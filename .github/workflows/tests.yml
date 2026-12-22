@@ -1,0 +1,73 @@
+name: Tests
+
+# Run the test suite on pull requests, on pushes to master and developer, and
+# when triggered manually (Actions tab -> "Tests" -> "Run workflow").
+#
+# The jobs run ONLY in the public repository jakobrunge/tigramite, where
+# GitHub Actions is free for the standard runners. In every other repository
+# (private copies, forks) the jobs are skipped: a skipped job uses no Actions
+# minutes and cannot fail for lack of them. Pull requests from forks to
+# jakobrunge/tigramite run here, in the public repository.
+on:
+  pull_request:
+  push:
+    branches: [master, developer]
+  workflow_dispatch:
+
+# Cancel superseded runs for the same ref.
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    if: github.repository == 'jakobrunge/tigramite'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Current versions of all dependencies, including the optional ones
+          # (torch as CPU build, for GPDCtorch).
+          - name: Python 3.12, current versions
+            python: "3.12"
+            install: >-
+              pip install torch --index-url https://download.pytorch.org/whl/cpu &&
+              pip install ".[all]" pytest pytest-xdist
+          # The minimum supported versions (setup.py). Without torch: the
+          # GPDCtorch tests are skipped.
+          - name: Python 3.10, minimum versions
+            python: "3.10"
+            install: >-
+              pip install numpy==1.26.0 scipy==1.10.0 joblib==1.2.0 six
+              scikit-learn==1.2.0 matplotlib==3.7.0 seaborn==0.12.2 ortools
+              pytest pytest-xdist &&
+              pip install --no-deps .
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: setup.py
+
+      - name: Install tigramite and the test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          ${{ matrix.install }}
+
+      - name: Show versions
+        run: pip list
+
+      - name: Run the tests
+        env:
+          MPLBACKEND: Agg
+        run: python -m pytest tests -q -n auto -rs

@@ -1,16 +1,18 @@
 """Tigramite causal inference for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 import numpy as np
-import math
+from tigramite._link_utils import reverse_link, links_to_graph
+from tigramite.time_series_graph_projection import (
+    _ts_dag_from_graph_array, _ts_mixed_from_graph_array,
+    check_stationary_mag, project_to_tsg_admg_array,
+    tsg_mag_from_tsg_admg_array)
 import itertools
 from copy import deepcopy
 from collections import defaultdict
-from tigramite.models import Models
-import struct
 
 class Graphs():
     r"""Graph class.
@@ -57,7 +59,7 @@ class Graphs():
 
                             'mag',
                             'tsg_mag',
-                            # 'stationary_mag',
+                            'stationary_mag',
                             # 'pag',
                             # 'tsg_pag',
                             # 'stationary_pag',
@@ -65,9 +67,12 @@ class Graphs():
         if graph_type not in supported_graphs:
             raise ValueError("Only graph types %s supported!" %supported_graphs)
 
-        # TODO?: check that masking aligns with hidden samples in variables
         if hidden_variables is None:
             hidden_variables = []
+        # Used by the latent projection in _construct_graph. CausalEffects sets
+        # this before calling Graphs.__init__; set it here as well so that
+        # Graphs can be used on its own with hidden variables.
+        self.hidden_variables = set(hidden_variables)
 
         # Only needed for later extension to MAG/PAGs
         if 'pag' in graph_type:
@@ -77,8 +82,6 @@ class Graphs():
             self.possible = False
             self.definite_status = False
 
-        # Not needed for now...
-        # self.ignore_time_bounds = False
 
         # Construct internal graph from input graph depending on graph type
         # and hidden variables
@@ -106,15 +109,11 @@ class Graphs():
             # Convert to shape [N, N, 1, 1] with dummy dimension
             # to process as tsg_dag or tsg_admg with potential hidden variables
             self.graph = np.expand_dims(graph, axis=(2, 3))
-            
-            # tau_max needed in _get_latent_projection_graph
-            # self.tau_max = 0
 
             if len(hidden_variables) > 0:
-                self.graph = self._get_latent_projection_graph() # stationary=False)
+                self.graph = self._get_latent_projection_graph()
                 self.graph_type = "tsg_admg"
             else:
-                # graph = self.graph
                 self.graph_type = 'tsg_' + graph_type
 
 
@@ -125,7 +124,7 @@ class Graphs():
                                  "For graph_type = %s only %s are allowed." % (graph_type, str(allowed_edges)))
             
             if len(hidden_variables) > 0:
-                raise ValueError(f"Hidden variables can not be combined with {graph_type}.")
+                raise ValueError(f"Hidden variables cannot be combined with {graph_type}.")
 
             if graph_type == 'mag':
                 if graph.ndim != 2:
@@ -135,10 +134,9 @@ class Graphs():
             else:
                 if graph.ndim != 4:
                     raise ValueError("tsg-graph_type assumes graph.shape=(N, N, tau_max+1, tau_max+1).")
-                # Then tau_max is implicitely derived from
-                # the dimensions
+                # tau_max is implicitly given by the dimensions
                 self.graph = graph
-                # self.tau_max = graph.shape[2] - 1
+                self.tau_max = graph.shape[2] - 1
                 self.graph_type = graph_type
 
         elif graph_type in ['tsg_dag', 'tsg_admg']:
@@ -150,19 +148,19 @@ class Graphs():
                 raise ValueError("Graph contains invalid graph edge. " +
                                  "For graph_type = %s only %s are allowed." %(graph_type, str(allowed_edges)))
 
-            # Then tau_max is implicitely derived from
-            # the dimensions 
+            # tau_max is implicitly given by the dimensions
             self.graph = graph
-            # self.tau_max = graph.shape[2] - 1
+            self.tau_max = graph.shape[2] - 1
 
             if len(hidden_variables) > 0:
-                self.graph = self._get_latent_projection_graph() #, stationary=False)
+                self.graph = self._get_latent_projection_graph()
                 self.graph_type = "tsg_admg"
             else:
                 self.graph_type = graph_type   
 
-        elif graph_type in ['stationary_dag', 'stationary_admg']:
-            # Currently only stationary_dag without hidden variables is supported
+        elif graph_type in ['stationary_dag', 'stationary_admg', 'stationary_mag']:
+            # Stationary DAG/ADMG/MAG, with optional hidden_variables, via the
+            # exact finite projection below (time_series_graph_projection)
             if graph.ndim != 3:
                 raise ValueError("stationary graph_type assumes graph.shape=(N, N, tau_max+1).")
             
@@ -171,113 +169,65 @@ class Graphs():
                 raise ValueError("Graph contains invalid graph edge. " +
                                  "For graph_type = %s only %s are allowed." %(graph_type, str(allowed_edges)))
 
-            # # TODO: remove if theory for stationary ADMGs is clear
-            # if graph_type == 'stationary_dag' and len(hidden_variables) > 0:
-            #     raise ValueError("Hidden variables currently not supported for "
-            #                      "stationary_dag.")
-
-            # For a stationary DAG without hidden variables it's sufficient to consider
-            # a tau_max that includes the parents of X, Y, M, and S. A conservative
-            # estimate thereof is simply the lag-dimension of the stationary DAG plus
-            # the maximum lag of XYS.
-            # statgraph_tau_max = graph.shape[2] - 1
-            # maxlag_XYS = 0
-            # for varlag in self.X.union(self.Y).union(self.S):
-            #     maxlag_XYS = max(maxlag_XYS, abs(varlag[1]))
-
-            # self.tau_max = maxlag_XYS + statgraph_tau_max
+            # graph[i,j,tau] is the link between (i, t-tau) and (j, t). For
+            # tau > 0 it cannot point from (j, t) back in time: '<--' is only
+            # accepted as the mirrored copy of graph[j,i,tau] = '-->'. The
+            # two entries of a contemporaneous pair must not contradict each
+            # other.
+            for i, j, tau in zip(*np.where(np.isin(graph, ["<--", "<-+"]))):
+                if tau > 0 and graph[j, i, tau] != self._reverse_link(graph[i, j, tau]):
+                    raise ValueError(
+                        "graph[%d,%d,%d]='%s': graph[i,j,tau] with tau > 0 "
+                        "is the link from (i, t-tau) to (j, t) and cannot "
+                        "point back in time. Set graph[%d,%d,%d]='%s' for a "
+                        "link from (%d, t-%d) to (%d, t)." % (
+                            i, j, tau, graph[i, j, tau], j, i, tau,
+                            self._reverse_link(graph[i, j, tau]), j, tau, i))
+            for i, j in zip(*np.where(graph[:, :, 0] != "")):
+                if (i != j and graph[j, i, 0] != ""
+                        and graph[j, i, 0] != self._reverse_link(graph[i, j, 0])):
+                    raise ValueError(
+                        "graph needs to have consistent contemporaneous "
+                        "edges: graph[%d,%d,0]='%s' requires "
+                        "graph[%d,%d,0]='%s'." % (
+                            i, j, graph[i, j, 0], j, i,
+                            self._reverse_link(graph[i, j, 0])))
 
             stat_graph = deepcopy(graph)
 
-            #########################################		
-            # Use this tau_max and construct ADMG by assuming paths of
-            # maximal lag 10*tau_max... TO BE REVISED!
+            # Construct the finite marginal ts-ADMG on the window [t-tau_max, t]
+            # EXACTLY: the construction of Gerhardus et al. (arXiv:2310.05526,
+            # Algorithms 1 and 2), with the common-ancestor queries decided by
+            # boolean VAR reachability (time_series_graph_projection.
+            # VARReachability) instead of the number-theoretic method of that
+            # paper. The previous construction searched for common ancestors
+            # before the window only up to max_lag = 10*tau_max and could miss
+            # bidirected edges (Examples B.1/B.2 of arXiv:2310.05526; see the
+            # tutorial causal_effect_estimation/
+            # stationary_graph_projection.ipynb for an example with a
+            # confounder 42 steps back).
             self.graph = graph
-            self.graph = self._get_latent_projection_graph(stationary=True)
-            self.graph_type = "tsg_admg"
-            #########################################
+            if graph_type == 'stationary_mag':
+                # A stationary ts-MAG (no selection bias) must be ancestral;
+                # this is decidable on the infinite graph via the Psi matrices
+                # of the directed part (check_stationary_mag). The projection
+                # then runs on the canonical ts-DAG, and the finite window is
+                # MAG-ified so that edge visibility / amenability can be
+                # evaluated on an actual MAG.
+                check_stationary_mag(_ts_mixed_from_graph_array(stat_graph))
+            self.graph = self.construct_graph_from_stationary_tsg(
+                stat_graph, self.tau_max, self.hidden_variables)
+            if graph_type == 'stationary_mag':
+                self.graph = tsg_mag_from_tsg_admg_array(self.graph)
+                self.graph_type = "tsg_mag"
+            else:
+                self.graph_type = "tsg_admg"
 
-            # Also create stationary graph extended to tau_max
-            self.stationary_graph = np.zeros((self.N, self.N, self.tau_max + 1), dtype='<U3')
+            # Also create stationary graph extended to tau_max (a user-given
+            # tau_max may be smaller than the lag dimension of the graph)
+            stat_tau = max(self.tau_max, stat_graph.shape[2] - 1)
+            self.stationary_graph = np.zeros((self.N, self.N, stat_tau + 1), dtype='<U3')
             self.stationary_graph[:, :, :stat_graph.shape[2]] = stat_graph
-
-            # allowed_edges = ["-->", "<--"]
-
-            # # Construct tsg_graph
-            # graph = np.zeros((self.N, self.N, self.tau_max + 1, self.tau_max + 1), dtype='<U3')
-            # graph[:] = ""
-            # for (i, j) in itertools.product(range(self.N), range(self.N)):
-            #     for jt, tauj in enumerate(range(0, self.tau_max + 1)):
-            #         for it, taui in enumerate(range(tauj, self.tau_max + 1)):
-            #             tau = abs(taui - tauj)
-            #             if tau == 0 and j == i:
-            #                 continue
-            #             if tau > statgraph_tau_max:
-            #                 continue                        
-
-            #             # if tau == 0:
-            #             #     if stat_graph[i, j, tau] == '-->':
-            #             #         graph[i, j, taui, tauj] = "-->" 
-            #             #         graph[j, i, tauj, taui] = "<--" 
-
-            #             #     # elif stat_graph[i, j, tau] == '<--':
-            #             #     #     graph[i, j, taui, tauj] = "<--"
-            #             #     #     graph[j, i, tauj, taui] = "-->" 
-            #             # else:
-            #             if stat_graph[i, j, tau] == '-->':
-            #                 graph[i, j, taui, tauj] = "-->" 
-            #                 graph[j, i, tauj, taui] = "<--" 
-            #             elif stat_graph[i, j, tau] == '<--':
-            #                 pass
-            #             elif stat_graph[i, j, tau] == '':
-            #                 pass
-            #             else:
-            #                 edge = stat_graph[i, j, tau]
-            #                 raise ValueError("Invalid graph edge %s. " %(edge) +
-            #                      "For graph_type = %s only %s are allowed." %(graph_type, str(allowed_edges)))
-      
-            #             # elif stat_graph[i, j, tau] == '<--':
-            #             #     graph[i, j, taui, tauj] = "<--"
-            #             #     graph[j, i, tauj, taui] = "-->" 
-
-            # self.graph_type = 'tsg_dag'
-            # self.graph = graph
-
-
-        # return (graph, graph_type, self.tau_max, hidden_variables)
-
-            # max_lag = self._get_maximum_possible_lag(XYZ=list(X.union(Y).union(S)), graph=graph)
-
-            # stat_mediators = self._get_mediators_stationary_graph(start=X, end=Y, max_lag=max_lag)
-            # self.tau_max = self._get_maximum_possible_lag(XYZ=list(X.union(Y).union(S).union(stat_mediators)), graph=graph)
-            # self.tau_max = graph_taumax
-            # for varlag in X.union(Y).union(S):
-            #     self.tau_max = max(self.tau_max, abs(varlag[1]))
-
-            # if verbosity > 0:
-            #     print("Setting tau_max = ", self.tau_max)
-
-            # if tau_max is None:
-            #     self.tau_max = graph_taumax
-            #     for varlag in X.union(Y).union(S):
-            #         self.tau_max = max(self.tau_max, abs(varlag[1]))
-
-            #     if verbosity > 0:
-            #         print("Setting tau_max = ", self.tau_max)
-            # else:
-                # self.tau_max = graph_taumax
-                # # Repeat hidden variable pattern 
-                # # if larger tau_max is given
-                # if self.tau_max > graph_taumax:
-                #     for lag in range(graph_taumax + 1, self.tau_max + 1):
-                #         for j in range(self.N):
-                #             if (j, -(lag % (graph_taumax+1))) in self.hidden_variables:
-                #                 self.hidden_variables.add((j, -lag))
-            # print(self.hidden_variables)
-
-        #     self.graph = self._get_latent_projection_graph(self.graph, stationary=True)
-        #     self.graph_type = "tsg_admg"
-        # else:
 
     def _check_graph(self, graph):
         """Checks that graph contains no invalid entries/structure.
@@ -305,7 +255,6 @@ class Graphs():
         graph_dict = defaultdict(list)
         for i, j, taui, tauj in zip(*np.where(graph)):
             edge = graph[i, j, taui, tauj]
-            # print((i, -taui), edge, (j, -tauj), graph[j, i, tauj, taui])
             if edge != self._reverse_link(graph[j, i, tauj, taui]):
                 raise ValueError(
                     "graph needs to have consistent edges (eg"
@@ -337,9 +286,9 @@ class Graphs():
         graph_dict must be represented as a dictionary mapping vertices to
         iterables of neighbouring vertices. For example:
 
-        >> cyclic({1: (2,), 2: (3,), 3: (1,)})
+        >> self._check_cyclic({1: (2,), 2: (3,), 3: (1,)})
         True
-        >> cyclic({1: (2,), 2: (3,), 3: (4,)})
+        >> self._check_cyclic({1: (2,), 2: (3,), 3: (4,)})
         False
         """
 
@@ -368,7 +317,7 @@ class Graphs():
         Since there are no cycles in the graph containing only the directed edges, we first calculate
         a (reversed) topological ordering of the nodes considering only the directed edges, and then it is sufficient
         to check for each bidirected edge that the endpoint with the lower order is not an ancestor
-        of the other endpoint using DFS on the nodes inbetween in the topological ordering.
+        of the other endpoint using DFS on the nodes in between in the topological ordering.
         """
         # Count incoming edges
         child_count = { i: 0 for i in range(self.N * (self.tau_max + 1))}
@@ -440,7 +389,6 @@ class Graphs():
                 for varlag in this_level:
                     for parent in self._get_parents(varlag):
                         i, tau = parent
-                        # print(varlag, parent, des_X)
                         if (parent in des_X
                             and parent not in mediators
                             # and parent not in potential_mediators
@@ -454,56 +402,9 @@ class Graphs():
 
         return mediators
 
-    def _get_mediators_stationary_graph(self, start, end, max_lag):
-        """Returns mediator variables on proper causal paths
-           from X to Y in a stationary graph."""
-
-        des_X = self._get_descendants_stationary_graph(start, max_lag)
-
-        mediators = set()
-
-        # Walk along proper causal paths backwards from Y to X
-        potential_mediators = set()
-        for y in end:
-            j, tau = y 
-            this_level = [y]
-            while len(this_level) > 0:
-                next_level = []
-                for varlag in this_level:
-                    for _, parent in self._get_adjacents_stationary_graph(graph=self.graph, 
-                                node=varlag, patterns=["<*-", "<*+"], max_lag=max_lag, exclude=None):
-                        i, tau = parent
-                        if (parent in des_X
-                            and parent not in mediators
-                            # and parent not in potential_mediators
-                            and parent not in start
-                            and parent not in end
-                            # and (-self.tau_max <= tau <= 0 or self.ignore_time_bounds)
-                            ):
-                            mediators = mediators.union(set([parent]))
-                            next_level.append(parent)
-                            
-                this_level = next_level  
-
-        return mediators
-
     def _reverse_link(self, link):
         """Reverse a given link, taking care to replace > with < and vice versa."""
-
-        if link == "":
-            return ""
-
-        if link[2] == ">":
-            left_mark = "<"
-        else:
-            left_mark = link[2]
-
-        if link[0] == "<":
-            right_mark = ">"
-        else:
-            right_mark = link[0]
-
-        return left_mark + link[1] + right_mark
+        return reverse_link(link)
 
     def _match_link(self, pattern, link):
         """Matches pattern including wildcards with link.
@@ -511,7 +412,7 @@ class Graphs():
            In an ADMG we have edge types ["-->", "<--", "<->", "+->", "<-+"].
            Here +-> corresponds to having both "-->" and "<->".
 
-           In a MAG we have edge types   ["-->", "<--", "<->", "---"].
+           In a MAG we have edge types   ["-->", "<--", "<->"].
         """
         
         if pattern == '' or link == '':
@@ -519,12 +420,10 @@ class Graphs():
         else:
             left_mark, middle_mark, right_mark = pattern
             if left_mark != '*':
-                # if link[0] != '+':
-                    if link[0] != left_mark: return False
+                if link[0] != left_mark: return False
 
             if right_mark != '*':
-                # if link[2] != '+':
-                    if link[2] != right_mark: return False 
+                if link[2] != right_mark: return False
             
             if middle_mark != '*' and link[1] != middle_mark: return False    
                        
@@ -537,9 +436,6 @@ class Graphs():
 
         if exclude is None:
             exclude = []
-        #     exclude = self.hidden_variables
-        # else:
-        #     exclude = set(exclude).union(self.hidden_variables)
 
         # Setup
         i, lag_i = node
@@ -553,12 +449,9 @@ class Graphs():
         adj = []
         # Find adjacencies going forward/contemp
         for k, lag_ik in zip(*np.where(graph[i,:,lag_i,:])):
-            # print((k, lag_ik), graph[i,k,lag_i,lag_ik]) 
-            # matches = [self._match_link(patt, graph[i,k,lag_i,lag_ik]) for patt in patterns]
-            # if np.any(matches):
             for patt in patterns:
                 if self._match_link(patt, graph[i,k,lag_i,lag_ik]):
-                    match = (k, -lag_ik)
+                    match = (int(k), -int(lag_ik))
                     if match not in exclude:
                         if return_link:
                             adj.append((graph[i,k,lag_i,lag_ik], match))
@@ -569,12 +462,9 @@ class Graphs():
         
         # Find adjacencies going backward/contemp
         for k, lag_ki in zip(*np.where(graph[:,i,:,lag_i])):  
-            # print((k, lag_ki), graph[k,i,lag_ki,lag_i]) 
-            # matches = [self._match_link(self._reverse_link(patt), graph[k,i,lag_ki,lag_i]) for patt in patterns]
-            # if np.any(matches):
             for patt in patterns:
                 if self._match_link(self._reverse_link(patt), graph[k,i,lag_ki,lag_i]):
-                    match = (k, -lag_ki)
+                    match = (int(k), -int(lag_ki))
                     if match not in exclude:
                         if return_link:
                             adj.append((self._reverse_link(graph[k,i,lag_ki,lag_i]), match))
@@ -681,33 +571,6 @@ class Graphs():
 
         return spouses
 
-    def _get_descendants_stationary_graph(self, W, max_lag):
-        """Get descendants of nodes in W up to time t in stationary graph.
-        
-        Includes the nodes themselves.
-        """
-
-        descendants = set(W)
-
-        for w in W:
-            j, tau = w 
-            this_level = [w]
-            while len(this_level) > 0:
-                next_level = []
-                for varlag in this_level:
-                    for _, child in self._get_adjacents_stationary_graph(graph=self.graph, 
-                                node=varlag, patterns=["-*>", "-*+"], max_lag=max_lag, exclude=None):
-                        i, tau = child
-                        if (child not in descendants 
-                            # and (-self.tau_max <= tau <= 0 or self.ignore_time_bounds)
-                            ):
-                            descendants = descendants.union(set([child]))
-                            next_level.append(child)
-
-                this_level = next_level       
-
-        return descendants
-
     def _get_descendants(self, W):
         """Get descendants of nodes in W up to time t.
         
@@ -750,16 +613,12 @@ class Graphs():
         """
 
         collider_path_nodes = set([])
-        # print("mediators ", mediators)
         for w in start_nodes:
-            # print(w)
             this_level = [w]
             while len(this_level) > 0:
                 next_level = []
                 for varlag in this_level:
-                    # print("\t", varlag, self._get_spouses(varlag))
                     for spouse in self._get_spouses(varlag):
-                        # print("\t\t", spouse)
                         _, tau = spouse
                         if (spouse not in collider_path_nodes
                             and spouse in mediators
@@ -780,40 +639,6 @@ class Graphs():
 
         return collider_path_nodes
 
-    def _get_adjacents_stationary_graph(self, graph, node, patterns, 
-        max_lag=0, exclude=None):
-        """Find adjacencies of node matching patterns in a stationary graph."""
-        
-        # graph = self.graph
-
-        # Setup
-        i, lag_i = node
-        if exclude is None: exclude = []
-        if type(patterns) == str:
-            patterns = [patterns]
-
-        # Init
-        adj = []
-
-        # Find adjacencies going forward/contemp
-        for k, lag_ik in zip(*np.where(graph[i,:,:])):  
-            matches = [self._match_link(patt, graph[i, k, lag_ik]) for patt in patterns]
-            if np.any(matches):
-                match = (k, lag_i + lag_ik)
-                if (k, lag_i + lag_ik) not in exclude and (-max_lag <= lag_i + lag_ik <= 0): # or self.ignore_time_bounds):
-                    adj.append((graph[i, k, lag_ik], match))
-        
-        # Find adjacencies going backward/contemp
-        for k, lag_ki in zip(*np.where(graph[:,i,:])):  
-            matches = [self._match_link(self._reverse_link(patt), graph[k, i, lag_ki]) for patt in patterns]
-            if np.any(matches):
-                match = (k, lag_i - lag_ki)
-                if (k, lag_i - lag_ki) not in exclude and (-max_lag <= lag_i - lag_ki <= 0): # or self.ignore_time_bounds):
-                    adj.append((self._reverse_link(graph[k, i, lag_ki]), match))         
-        
-        adj = list(set(adj))
-        return adj
-
     def _get_canonical_dag_from_graph(self, graph):
         """Constructs canonical DAG as links_coeffs dictionary from graph.
 
@@ -824,7 +649,6 @@ class Graphs():
         """
 
         N, N, tau_maxplusone = graph.shape
-        tau_max = tau_maxplusone - 1
 
         links = {j: [] for j in range(N)}
 
@@ -847,11 +671,6 @@ class Graphs():
                 links[i].append((latent_index, 0))
                 links[j].append((latent_index, -tau))
                 latent_index += 1
-            # elif edge_type == "---":
-            #     links[latent_index] = []
-            #     selection_vars.append(latent_index)
-            #     links[latent_index].append((i, -tau))
-            #     links[latent_index].append((j, 0))
             #     latent_index += 1
             elif edge_type == "+->":
                 links[j].append((i, -tau))
@@ -862,100 +681,74 @@ class Graphs():
             elif edge_type == "<-+":
                 links[i].append((j, -tau))
                 links[latent_index] = []
-                links[i].append((latent_index, 0))
-                links[j].append((latent_index, -tau))
+                links[j].append((latent_index, 0))
+                links[i].append((latent_index, -tau))
                 latent_index += 1
 
         return links
 
 
-    def _get_maximum_possible_lag(self, XYZ, graph):
-        """Construct maximum relevant time lag for d-separation in stationary graph.
+    def construct_graph_from_stationary_tsg(self, stat_graph, tau_max,
+                                            hidden_variables=None):
+        """Exact finite marginal ts-ADMG on the window [t-tau_max, t] of an
+        infinite stationary graph, via the projection of Gerhardus et al.
+        (arXiv:2310.05526) with an exact VAR-reachability common-ancestor
+        engine (see tigramite.time_series_graph_projection).
 
-        TO BE REVISED!
+        This is a provably correct replacement for the earlier stationary branch of
+        ``_get_latent_projection_graph``: the only nontrivial question in that
+        construction is whether two in-window vertices share a common ancestor
+        lying before t-tau_max (the bidirected-edge condition cond_ii), which
+        the projection answers exactly and in finite time (Theorems 1+2),
+        rather than by a bounded _check_path search with an unsound
+        max_lag = 10*tau_max heuristic.
 
+        Parameters
+        ----------
+        stat_graph : array
+            The stationary graph array, shape (N, N, graph_tau+1).
+        tau_max : int
+            Observed window length.
+        hidden_variables : list of (var, lag) tuples, optional
+            Hidden time-steps with lag <= 0, matching Tigramite's per-(var, lag)
+            ``hidden_variables`` semantics.
         """
+        ts = _ts_dag_from_graph_array(stat_graph)
+        if hidden_variables:
+            hidden_cells = {(v, abs(lag)) for (v, lag) in hidden_variables}
+        else:
+            hidden_cells = None
+        return project_to_tsg_admg_array(ts, p=int(tau_max),
+                                         hidden_cells=hidden_cells)
 
-        def _repeating(link, seen_path):
-            """Returns True if a link or its time-shifted version is already
-            included in seen_links."""
-            i, taui = link[0]
-            j, tauj = link[1]
+    def _get_latent_projection_graph(self):
+        """Latent projection (Pearl 2009) of a finite graph onto its observed
+        vertices.
 
-            for index, seen_link in enumerate(seen_path[:-1]):
-                seen_i, seen_taui = seen_link
-                seen_j, seen_tauj = seen_path[index + 1]
+        Used for the finite graph types ('dag', 'admg', 'tsg_dag',
+        'tsg_admg'): self.graph, of shape (N, N, tau_max+1, tau_max+1), is
+        taken as the complete graph, so no vertices outside the array (e.g.
+        before t-tau_max) are considered. The vertices in
+        self.hidden_variables, which can be individual time steps (i, -tau),
+        are marginalised. The stationary graph types are not projected here:
+        they are projected exactly at construction, including confounding
+        from before the window, by construct_graph_from_stationary_tsg.
 
-                if (i == seen_i and j == seen_j
-                    and abs(tauj-taui) == abs(seen_tauj-seen_taui)):
-                    return True
+        For observed vertices u = (i, -taui) and v = (j, -tauj), the result
+        contains
+          (i)  u --> v iff the graph has a directed path u --> ... --> v whose
+               non-endpoint vertices are all hidden;
+          (ii) u <-> v iff the graph has a path u <-* ... *-> v whose
+               non-endpoint vertices are all hidden non-colliders (a hidden
+               common cause, or a bidirected edge);
+        '+->' if both (i) and (ii) hold. A directed path in both directions
+        raises ValueError (cycle).
 
-            return False
-
-        # TODO: does this work with PAGs?
-        # if self.possible:
-        #     patterns=['<*-', '<*o', 'o*o'] 
-        # else:
-        #     patterns=['<*-'] 
-
-        canonical_dag_links = self._get_canonical_dag_from_graph(graph)
-
-        max_lag = 0
-        for node in XYZ:
-            j, tau = node   # tau <= 0
-            max_lag = max(max_lag, abs(tau))
-
-            causal_path = []
-            queue = [(node, causal_path)]
-
-            while queue:
-                varlag, causal_path = queue.pop()
-                causal_path = [varlag] + causal_path
-
-                var, lag = varlag
-                for partmp in canonical_dag_links[var]:
-                    i, tautmp = partmp
-                    # Get shifted lag since canonical_dag_links is at t=0
-                    tau = tautmp + lag
-                    par = (i, tau)
-
-                    if (par not in causal_path):
-                    
-                        if len(causal_path) == 1:
-                            queue.append((par, causal_path))
-                            continue
-
-                        if (len(causal_path) > 1) and not _repeating((par, varlag), causal_path):
-                            
-                                max_lag = max(max_lag, abs(tau))
-                                queue.append((par, causal_path))
-
-        return max_lag
-
-    def _get_latent_projection_graph(self, stationary=False):
-        """For DAGs/ADMGs uses the Latent projection operation (Pearl 2009).
-
-           Assumes a normal or stationary graph with potentially unobserved nodes.
-           Also allows particular time steps to be unobserved. By stationarity
-           that pattern of unobserved nodes is repeated into -infinity.
-
-           Latent projection operation for latents = nodes before t-tau_max or due to <->:
-           (i)  auxADMG contains (i, -taui) --> (j, -tauj) iff there is a directed path 
-                (i, -taui) --> ... --> (j, -tauj) on which
-                every non-endpoint vertex is in hidden variables (= not in observed_vars)
-                here iff (i, -|taui-tauj|) --> j in graph
-           (ii) auxADMG contains (i, -taui) <-> (j, -tauj) iff there exists a path of the 
-                form (i, -taui) <-- ... --> (j, -tauj) on
-                which every non-endpoint vertex is non-collider AND in L (=not in observed_vars)
-                here iff (i, -|taui-tauj|) <-> j OR there is path 
-                (i, -taui) <-- nodes before t-tau_max --> (j, -tauj)
+        Returns
+        -------
+        aux_graph : array of shape (N, N, tau_max+1, tau_max+1)
+            The projected graph.
         """
-        
-        # graph = self.graph
-
-        # if self.hidden_variables is None:
-        #     hidden_variables_here = []
-        # else:
         hidden_variables_here = self.hidden_variables
 
         aux_graph = np.zeros((self.N, self.N, self.tau_max + 1, self.tau_max + 1), dtype='<U3')
@@ -968,89 +761,53 @@ class Graphs():
                         continue
                     if (i, -taui) in hidden_variables_here or (j, -tauj) in hidden_variables_here:
                         continue
-                    # print("\n")
-                    # print((i, -taui), (j, -tauj))
 
-                    cond_i_xy = (
-                            # tau <= graph_taumax 
-                        # and (graph[i, j, tau] == '-->' or graph[i, j, tau] == '+->') 
-                        #     )
-                          # and 
-                          self._check_path( #graph=graph,
-                                                start=[(i, -taui)],
-                                                 end=[(j, -tauj)],
-                                                 conditions=None,
-                                                 starts_with=['-*>', '+*>'],
-                                                 ends_with=['-*>', '+*>'],
-                                                 path_type='causal',
-                                                 hidden_by_taumax=False,
-                                                 hidden_variables=hidden_variables_here,
-                                                 stationary_graph=stationary,
-                                                 ))
-                    cond_i_yx = (
-                        # tau <= graph_taumax 
-                        # and (graph[i, j, tau] == '<--' or graph[i, j, tau] == '<-+') 
-                        #     )
-                        # and 
-                        self._check_path( #graph=graph,
-                                              start=[(j, -tauj)],
-                                               end=[(i, -taui)],
-                                               conditions=None,
-                                               starts_with=['-*>', '+*>'],
-                                               ends_with=['-*>', '+*>'],
-                                               path_type='causal',
-                                               hidden_by_taumax=False,
-                                               hidden_variables=hidden_variables_here,
-                                               stationary_graph=stationary,
-                                               ))
-                    if stationary:
-                        hidden_by_taumax_here = True
-                    else:
-                        hidden_by_taumax_here = False
-
-                    cond_ii = (
-                        # tau <= graph_taumax 
-                                # and 
-                                (
-                                #     graph[i, j, tau] == '<->' 
-                                # or graph[i, j, tau] == '+->' or graph[i, j, tau] == '<-+')) 
-                                    self._check_path( #graph=graph,
-                                                start=[(i, -taui)],
-                                                 end=[(j, -tauj)],
-                                                 conditions=None,
-                                                 starts_with=['<**', '+**'],
-                                                 ends_with=['**>', '**+'],
-                                                 path_type='any',
-                                                 hidden_by_taumax=hidden_by_taumax_here,
-                                                 hidden_variables=hidden_variables_here,
-                                                 stationary_graph=stationary,
-                                                 )))
+                    cond_i_xy = self._check_path(
+                        start=[(i, -taui)],
+                        end=[(j, -tauj)],
+                        conditions=None,
+                        starts_with=['-*>', '+*>'],
+                        ends_with=['-*>', '+*>'],
+                        path_type='causal',
+                        hidden_variables=hidden_variables_here,
+                        )
+                    cond_i_yx = self._check_path(
+                        start=[(j, -tauj)],
+                        end=[(i, -taui)],
+                        conditions=None,
+                        starts_with=['-*>', '+*>'],
+                        ends_with=['-*>', '+*>'],
+                        path_type='causal',
+                        hidden_variables=hidden_variables_here,
+                        )
+                    cond_ii = self._check_path(
+                        start=[(i, -taui)],
+                        end=[(j, -tauj)],
+                        conditions=None,
+                        starts_with=['<**', '+**'],
+                        ends_with=['**>', '**+'],
+                        path_type='any',
+                        hidden_variables=hidden_variables_here,
+                        )
 
                     if cond_i_xy and not cond_i_yx and not cond_ii:
-                        aux_graph[i, j, taui, tauj] = "-->"  #graph[i, j, tau]
-                        # if tau == 0:
-                        aux_graph[j, i, tauj, taui] = "<--"  # graph[j, i, tau]
+                        aux_graph[i, j, taui, tauj] = "-->"
+                        aux_graph[j, i, tauj, taui] = "<--"
                     elif not cond_i_xy and cond_i_yx and not cond_ii:
-                        aux_graph[i, j, taui, tauj] = "<--"  #graph[i, j, tau]
-                        # if tau == 0:
-                        aux_graph[j, i, tauj, taui] = "-->"  # graph[j, i, tau]
+                        aux_graph[i, j, taui, tauj] = "<--"
+                        aux_graph[j, i, tauj, taui] = "-->"
                     elif not cond_i_xy and not cond_i_yx and cond_ii:
                         aux_graph[i, j, taui, tauj] = '<->'
-                        # if tau == 0:
                         aux_graph[j, i, tauj, taui] = '<->'
                     elif cond_i_xy and not cond_i_yx and cond_ii:
                         aux_graph[i, j, taui, tauj] = '+->'
-                        # if tau == 0:
-                        aux_graph[j, i, tauj, taui] = '<-+'                        
+                        aux_graph[j, i, tauj, taui] = '<-+'
                     elif not cond_i_xy and cond_i_yx and cond_ii:
                         aux_graph[i, j, taui, tauj] = '<-+'
-                        # if tau == 0:
-                        aux_graph[j, i, tauj, taui] = '+->' 
+                        aux_graph[j, i, tauj, taui] = '+->'
                     elif cond_i_xy and cond_i_yx:
-                        raise ValueError("Cycle between %s and %s!" %(str(i, -taui), str(j, -tauj)))
-                    # print(aux_graph[i, j, taui, tauj])
-
-                    # print((i, -taui), (j, -tauj), cond_i_xy, cond_i_yx, cond_ii, aux_graph[i, j, taui, tauj], aux_graph[j, i, tauj, taui])
+                        raise ValueError("Cycle between %s and %s!"
+                                         % (str((i, -taui)), str((j, -tauj))))
 
         return aux_graph
 
@@ -1062,47 +819,31 @@ class Graphs():
         ends_with=None,
         path_type='any',
         # causal_children=None,
-        stationary_graph=False,
-        hidden_by_taumax=False,
         hidden_variables=None,
         ):
         """Check whether an open/active path between start and end given conditions exists.
         
         Also allows to restrict start and end patterns and to consider causal/non-causal paths
 
-        hidden_by_taumax and hidden_variables are relevant for the latent projection operation.
+        hidden_variables is relevant for the latent projection operation.
         """
 
 
         if conditions is None:
             conditions = set([])
-        # if conditioned_variables is None:
-        #     S = []
 
         start = set(start)
         end = set(end)
         conditions = set(conditions)
         
-        # Get maximal possible time lag of a connecting path
-        # See Thm. XXXX - TO BE REVISED!
-        XYZ = start.union(end).union(conditions)
-        if stationary_graph:
-            max_lag = 10*self.tau_max  # TO BE REVISED! self._get_maximum_possible_lag(XYZ, self.graph)
-            causal_children = list(self._get_mediators_stationary_graph(start, end, max_lag).union(end))
-        else:
-            max_lag = None
+        # Stationary graphs are projected to a finite tsg_admg at construction
+        # (construct_graph_from_stationary_tsg, the exact projection of
+        # arXiv:2310.05526), so paths are always checked on a finite graph.
+        # Mediators are only needed to restrict to (non-)causal paths.
+        if path_type != 'any':
             causal_children = list(self.get_mediators(start, end).union(end))
        
-        # if hidden_variables is None:
-        #     hidden_variables = set([])
 
-        if hidden_by_taumax:
-            if hidden_variables is None:
-                hidden_variables = set([])
-            hidden_variables = hidden_variables.union([(k, -tauk) for k in range(self.N) 
-                                            for tauk in range(self.tau_max+1, max_lag + 1)])
-
-        # print("causal_children ", causal_children)
 
         if starts_with is None:
             starts_with = ['***']
@@ -1116,21 +857,13 @@ class Graphs():
         #
         # Breadth-first search to find connection
         #
-        # print("\nstart, starts_with, ends_with, end ", start, starts_with, ends_with, end)
-        # print("hidden_variables ", hidden_variables)
         start_from = set()
         for x in start:
-            if stationary_graph:
-                link_neighbors = self._get_adjacents_stationary_graph(graph=self.graph, node=x, patterns=starts_with, 
-                                        max_lag=max_lag, exclude=list(start))
-            else:
-                link_neighbors = self._find_adj(node=x, patterns=starts_with, exclude=list(start), return_link=True)
+            link_neighbors = self._find_adj(node=x, patterns=starts_with, exclude=list(start), return_link=True)
             
             for link_neighbor in link_neighbors:
                 link, neighbor = link_neighbor
 
-                # if before_taumax and neighbor[1] >= -self.tau_max:
-                #     continue
 
                 if (hidden_variables is not None and neighbor not in end
                                     and neighbor not in hidden_variables):
@@ -1145,7 +878,6 @@ class Graphs():
                         continue                    
                 start_from.add((x, link, neighbor))
 
-        # print("start, end, start_from ", start, end, start_from)
 
         visited = set()
         for (varlag_i, link_ik, varlag_k) in start_from:
@@ -1154,15 +886,11 @@ class Graphs():
         # Traversing through motifs i *-* k *-* j
         while start_from:
 
-            # print("Continue ", start_from)
-            # for (link_ik, varlag_k) in start_from:
             removables = []
             for (varlag_i, link_ik, varlag_k) in start_from:
 
-                # print("varlag_k in end ", varlag_k in end, link_ik)
                 if varlag_k in end:
                     if np.any([self._match_link(patt, link_ik) for patt in ends_with]):
-                        # print("Connected ", varlag_i, link_ik, varlag_k)
                         return True
                     else:
                         removables.append((varlag_i, link_ik, varlag_k))
@@ -1176,27 +904,14 @@ class Graphs():
             # link_ik, varlag_k = start_from.pop()
             varlag_i, link_ik, varlag_k = start_from.pop()
 
-            # print("Get k = ", link_ik, varlag_k)
-            # print("start_from ", start_from)
-            # print("visited    ", visited)
 
-            if stationary_graph:
-                link_neighbors = self._get_adjacents_stationary_graph(graph=self.graph, node=varlag_k, patterns='***', 
-                                        max_lag=max_lag, exclude=list(start))
-            else:
-                link_neighbors = self._find_adj(node=varlag_k, patterns='***', exclude=list(start), return_link=True)
+            link_neighbors = self._find_adj(node=varlag_k, patterns='***', exclude=list(start), return_link=True)
             
-            # print("link_neighbors ", link_neighbors)
             for link_neighbor in link_neighbors:
                 link_kj, varlag_j = link_neighbor
-                # print("Walk ", link_ik, varlag_k, link_kj, varlag_j)
 
-                # print ("visited ", (link_kj, varlag_j), visited)
                 if (link_kj, varlag_j) in visited:
-                # if (varlag_i, link_kj, varlag_j) in visited:
-                    # print("in visited")
                     continue
-                # print("Not in visited")
 
                 if path_type == 'causal':
                     if not (self._match_link('-*>', link_kj) or self._match_link('+*>', link_kj)):
@@ -1206,7 +921,6 @@ class Graphs():
                 # then add link_kj, varlag_j to visited and start_from
                 left_mark = link_ik[2]
                 right_mark = link_kj[0]
-                # print(left_mark, right_mark)
 
                 if self.definite_status:
                     # Exclude paths that are not definite_status implying that any of the following
@@ -1225,37 +939,31 @@ class Graphs():
                     # If k is in conditions and motif is *-o k o-*, then motif is blocked since
                     # i and j are non-adjacent due to the check above
                     if varlag_k in conditions and (left_mark == 'o' and right_mark == 'o'):
-                        # print("Motif closed ", link_ik, varlag_k, link_kj, varlag_j )
                         continue  # [('>', '<'), ('>', '+'), ('+', '<'), ('+', '+')]
 
                 # If k is in conditions and left or right mark is tail '-', then motif is blocked
                 if varlag_k in conditions and (left_mark == '-' or right_mark == '-'):
-                    # print("Motif closed ", link_ik, varlag_k, link_kj, varlag_j )
                     continue  # [('>', '<'), ('>', '+'), ('+', '<'), ('+', '+')]
 
                 # If k is not in conditions and left and right mark are heads '><', then motif is blocked
                 if varlag_k not in conditions and (left_mark == '>' and right_mark == '<'):
-                    # print("Motif closed ", link_ik, varlag_k, link_kj, varlag_j )
                     continue  # [('>', '<'), ('>', '+'), ('+', '<'), ('+', '+')]
 
                 # if (before_taumax and varlag_j not in end 
                 #     and varlag_j[1] >= -self.tau_max):
                 #     # print("before_taumax ", varlag_j)
-                #     continue
 
                 if (hidden_variables is not None and varlag_j not in end
                                     and varlag_j not in hidden_variables):
                     continue
 
                 # Motif is open
-                # print("Motif open ", link_ik, varlag_k, link_kj, varlag_j )
                 # start_from.add((link_kj, varlag_j))
                 visited.add((link_kj, varlag_j))
                 start_from.add((varlag_k, link_kj, varlag_j))
                 # visited.add((varlag_k, link_kj, varlag_j))
 
 
-        # print("Separated")
         return False
 
 
@@ -1322,7 +1030,7 @@ class Graphs():
 
     def _get_adjacency(self, varleg):
         """
-        Get all the nodes that are connect to varleg by any sort of edge. No pattern matching needed.
+        Get all the nodes that are connected to varleg by any sort of edge. No pattern matching needed.
         """
         var, leg = varleg
         adjacency_matrix = self.graph[var][:, abs(leg)]
@@ -1333,7 +1041,7 @@ class Graphs():
     def _edge_is_visible(self, edge):
         """
         This function returns true if the edge is visible. In a DAG or CPDAG all directed edges are visible. In a MAG
-        PAG an edge X-->Y is visible if there exists a node V not adjacent to Y such that there is a collider path from
+        or PAG an edge X-->Y is visible if there exists a node V not adjacent to Y such that there is a collider path from
         V into X where all (possibly zero) mediators are parents of Y.
 
         Parameters
@@ -1341,7 +1049,6 @@ class Graphs():
         edge : an ordered pair of nodes X and Y, each consisting of their variable index and time lag
         """
         (x, xlag), (y, ylag) = edge
-        # print(x, xlag, y, ylag)
         # only directed edges can be visible
         if self.graph[x][y][abs(xlag)][abs(ylag)] != '-->':
             return False
@@ -1352,14 +1059,14 @@ class Graphs():
         y_parents = set(self._get_parents(edge[1]))
         collider_path_nodes = self._get_collider_path_nodes([edge[0]], y_parents, with_parents=False)
         if collider_path_nodes == set():
-            #make sure that the lag of y is given as a negative number
+            #make sure that the lag of x is given as a negative number
             collider_path_nodes.add((x,- abs(xlag)))
-        # chack if non-adjacent exists with edge into X or the collider path
+        # check if non-adjacent exists with edge into X or the collider path
         for node in collider_path_nodes:
             if not (set(self._get_spouses(node)).union(set(self._get_parents(node))) - set(self._get_adjacency(edge[1]))
                     == set()):
                 return True
-        #chack if such a node is not a parent of Y
+        #check if such a node is not a parent of Y
         return False
 
 
@@ -1368,12 +1075,24 @@ class Graphs():
         A function that returns whether the Graph is amenable with respect to source_nodes and target_nodes.
 
         The graph is amenable with respect to source_nodes and target_nodes if every first edge on every
-        proper possibly directed path from a source to a target node is visible.
+        proper possibly directed path from a source to a target node is visible (Perković et al. 2018).
+        Only for an amenable graph can a valid adjustment set exist.
 
         Parameters
         ----------
-        source_nodes : list of nodes (tupels containing a varable index in [0,self.N) and a time lag in [-self.tau_max, 0]
-        target_nodes : list of nodes (tupels containing a varable index in [0,self.N) and a time lag in [-self.tau_max, 0]
+        source_nodes : list of nodes (tuples containing a variable index in [0,self.N) and a time lag in [-self.tau_max, 0])
+        target_nodes : list of nodes (tuples containing a variable index in [0,self.N) and a time lag in [-self.tau_max, 0])
+
+        Returns
+        -------
+        amenable : bool
+
+        References
+        ----------
+        E. Perković, J. Textor, M. Kalisch, M. H. Maathuis: Complete graphical
+        characterization and construction of adjustment sets in Markov
+        equivalence classes of ancestral graphs. Journal of Machine Learning
+        Research 18(220):1-62, 2018.
         """
         if self.graph_type in ['dag', 'tsg_dag', 'stationary_dag']:
             return True
@@ -1395,7 +1114,7 @@ class Graphs():
         """Helper function to convert graph to dictionary of links.
 
         Parameters
-        ---------
+        ----------
         graph : array of shape (N, N, tau_max+1)
             Matrix format of graph in string format.
 
@@ -1413,10 +1132,10 @@ class Graphs():
 
         if parents_only:
             for (i, j, tau) in zip(*np.where(graph=='-->')):
-                links[j][(i, -tau)] = graph[i,j,tau]
+                links[int(j)][(int(i), -int(tau))] = str(graph[i,j,tau])
         else:
             for (i, j, tau) in zip(*np.where(graph!='')):
-                links[j][(i, -tau)] = graph[i,j,tau]
+                links[int(j)][(int(i), -int(tau))] = str(graph[i,j,tau])
 
         return links
 
@@ -1425,7 +1144,7 @@ class Graphs():
         """Helper function to convert dictionary of links to graph array format.
 
         Parameters
-        ---------
+        ----------
         links : dict
             Dictionary of form {0:[((0, -1), coeff, func), ...], 1:[...], ...}.
             Also format {0:[(0, -1), ...], 1:[...], ...} is allowed.
@@ -1435,86 +1154,6 @@ class Graphs():
         Returns
         -------
         graph : array of shape (N, N, tau_max+1)
-            Matrix format of graph with 1 for true links and 0 else.
+            Graph with '-->' for links (and '<--' in the mirrored lag-0 entry).
         """
-
-        def _get_minmax_lag(links):
-            """Helper function to retrieve tau_min and tau_max from links.
-            """
-
-            N = len(links)
-
-            # Get maximum time lag
-            min_lag = np.inf
-            max_lag = 0
-            for j in range(N):
-                for link_props in links[j]:
-                    if len(link_props) > 2:
-                        var, lag = link_props[0]
-                        coeff = link_props[1]
-                        # func = link_props[2]
-                        if coeff != 0.:
-                            min_lag = min(min_lag, abs(lag))
-                            max_lag = max(max_lag, abs(lag))
-                    else:
-                        var, lag = link_props
-                        min_lag = min(min_lag, abs(lag))
-                        max_lag = max(max_lag, abs(lag))   
-
-            return min_lag, max_lag
-
-        N = len(links)
-
-        # Get maximum time lag
-        min_lag, max_lag = _get_minmax_lag(links)
-
-        # Set maximum lag
-        if tau_max is None:
-            tau_max = max_lag
-        else:
-            if max_lag > tau_max:
-                raise ValueError("tau_max is smaller than maximum lag = %d "
-                                 "found in links, use tau_max=None or larger "
-                                 "value" % max_lag)
-
-        graph = np.zeros((N, N, tau_max + 1), dtype='<U3')
-        for j in links.keys():
-            for link_props in links[j]:
-                if len(link_props) > 2:
-                    var, lag = link_props[0]
-                    coeff = link_props[1]
-                    if coeff != 0.:
-                        graph[var, j, abs(lag)] = "-->"
-                        if lag == 0:
-                            graph[j, var, 0] = "<--"
-                else:
-                    var, lag = link_props
-                    graph[var, j, abs(lag)] = "-->"
-                    if lag == 0:
-                        graph[j, var, 0] = "<--"
-
-        return graph
-
-
-if __name__ == '__main__':
-    
-    # Consider some toy data
-    import tigramite
-    import tigramite.toymodels.structural_causal_processes as toys
-    import tigramite.data_processing as pp
-    import tigramite.plotting as tp
-    from matplotlib import pyplot as plt
-    import sys
-
-    # # Use staticmethod to get graph
-    graph = np.array([['', '-->'],
-                      ['<--', '']], dtype='<U3')
-    
-
-    # # Initialize class as `stationary_dag`
-    causal_effects = Graphs(graph, graph_type='dag', tau_max=0,
-                                verbosity=1)
-
-
-
-
+        return links_to_graph(links, tau_max=tau_max)

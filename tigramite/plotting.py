@@ -1,31 +1,119 @@
 """Tigramite plotting package."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 import numpy as np
-import json, warnings, os, pathlib
+from tigramite._link_utils import reverse_link
 import matplotlib
-import networkx as nx
 from matplotlib.colors import ListedColormap
 import matplotlib.transforms as transforms
 from matplotlib import pyplot, ticker
 from matplotlib.ticker import FormatStrFormatter
 import matplotlib.patches as mpatches
-from matplotlib.collections import PatchCollection
-from mpl_toolkits.axes_grid1 import make_axes_locatable
-import sys
 from operator import sub
-import tigramite.data_processing as pp
 from copy import deepcopy
-import matplotlib.path as mpath
 import matplotlib.patheffects as PathEffects
 from mpl_toolkits.axisartist.axislines import Axes
 import csv
 
 
-# TODO: Add proper docstrings to internal functions...
+
+
+def _get_cmap(cmap):
+    """Resolve a colormap by name, passing Colormap instances through.
+
+    Replacement for the deprecated ``pyplot.get_cmap`` (deprecated since
+    Matplotlib 3.7): looks up registered colormaps via ``matplotlib.colormaps``
+    when given a name, and returns an already-instantiated ``Colormap`` (or
+    ``None``) unchanged so callers can pass either form.
+    """
+    if cmap is None or isinstance(cmap, matplotlib.colors.Colormap):
+        return cmap
+    return matplotlib.colormaps[cmap]
+_BAR_KWARGS = {"alpha", "edgecolor", "linewidth", "linestyle", "hatch",
+               "label", "zorder", "align", "bottom", "log", "capsize",
+               "ecolor", "error_kw", "xerr", "yerr", "facecolor", "lw", "ls",
+               "ec", "fc"}
+
+
+def _filter_bar_kwargs(kwargs):
+    """Keep only keyword arguments valid for ``Axes.bar`` from a dict of
+    seaborn ``kdeplot`` arguments (used when a categorical marginal is drawn
+    as a bar plot instead of a KDE)."""
+    return {k: v for k, v in kwargs.items() if k in _BAR_KWARGS}
+
+
+class _DiGraph:
+    """Minimal directed graph container used by the plotting code.
+
+    Supports:
+
+      * construction from a square adjacency matrix (nonzero entry ``[u, v]``
+        denotes a directed edge ``u -> v``, including self-loops), with nodes
+        indexed ``0..N-1``;
+      * ``len(G)`` returning the number of nodes;
+      * ``G.nodes`` supporting ``G.nodes[u][key] = value`` and read-back, with
+        per-node attribute dicts that survive ``copy.deepcopy``;
+      * ``G.edges(data=True)`` yielding ``(u, v, attr_dict)`` triples in
+        row-major adjacency order, where the attribute dicts are mutable and
+        persist (the drawing code annotates edges in one pass and reads the
+        annotations back in a later pass).
+    """
+
+    def __init__(self, adjacency):
+        adjacency = np.asarray(adjacency)
+        n = adjacency.shape[0]
+        self.nodes = {i: {} for i in range(n)}
+        # Edge attribute dicts keyed by (u, v), in row-major adjacency order.
+        self._edges = {(int(u), int(v)): {}
+                       for u in range(n)
+                       for v in np.nonzero(adjacency[u])[0]}
+
+    def __len__(self):
+        return len(self.nodes)
+
+    def __iter__(self):
+        return iter(self.nodes)
+
+    def __contains__(self, node):
+        return node in self.nodes
+
+    def edges(self, data=False):
+        if data:
+            return [(u, v, attr) for (u, v), attr in self._edges.items()]
+        return list(self._edges.keys())
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        new = _DiGraph.__new__(_DiGraph)
+        new.nodes = deepcopy(self.nodes, memo)
+        new._edges = deepcopy(self._edges, memo)
+        return new
+
+
+def _circular_layout(n):
+    """Position n nodes evenly on the unit circle.
+
+    Returns a dict mapping each node index 0..n-1 to its 2D position, centred
+    on the mean and rescaled so that the maximal absolute coordinate is 1.
+    """
+    if n == 0:
+        return {}
+    if n == 1:
+        return {0: np.array([0.0, 0.0])}
+    # Discard the extra angle since it matches 0 radians.
+    theta = np.linspace(0, 1, n + 1)[:-1] * 2 * np.pi
+    theta = theta.astype(np.float32)
+    pos = np.column_stack([np.cos(theta), np.sin(theta), np.zeros((n, 0))])
+    # Centre on mean, scale so max abs coordinate == 1.
+    pos -= pos.mean(axis=0)
+    lim = np.abs(pos).max()
+    if lim > 0:
+        pos *= 1.0 / lim
+    pos = pos + np.zeros(2)
+    return {i: pos[i] for i in range(n)}
 
 
 def _par_corr_trafo(cmi):
@@ -77,7 +165,7 @@ def _make_nice_axes(ax, where=None, skip=1, color=None):
 
     for loc, spine in ax.spines.items():
         if loc in where:
-            spine.set_position(("outward", 5))  # outward by 10 points
+            spine.set_position(("outward", 5))  # outward by 5 points
             spine.set_color(color[loc])
             if loc == "left" or loc == "right":
                 pyplot.setp(ax.get_yticklines(), color=color[loc])
@@ -122,7 +210,7 @@ def _make_nice_axes(ax, where=None, skip=1, color=None):
 
 def _get_absmax(val_matrix):
     """Get value at absolute maximum in lag function array.
-    For an (N, N, tau)-array this comutes the lag of the absolute maximum
+    For an (N, N, tau)-array this computes the lag of the absolute maximum
     along the tau-axis and stores the (positive or negative) value in
     the (N,N)-array absmax."""
 
@@ -150,11 +238,11 @@ def _add_timeseries(
 
     Parameters
     ----------
-    fig : figure instance
-        Figure instance.
-    axes : axis instance
-        Either gridded axis object or single axis instance.
-    grey_masked_samples : bool, optional (default: False)
+    dataframe : data object
+        Tigramite dataframe object.
+    fig_axes : tuple of (figure instance, axis instance)
+        Figure and either gridded axis object or single axis instance.
+    grey_masked_samples : {False, 'fill', 'data'}, optional (default: False)
         Whether to mark masked samples by grey fills ('fill') or grey data
         ('data').
     show_meanline : bool
@@ -181,32 +269,27 @@ def _add_timeseries(
     else:
         mask = None
 
-    missing_flag = dataframe.missing_flag
     time = dataframe.datatime[selected_dataset]
     T = len(time)
 
     if selected_variables is None:
         selected_variables = list(range(dataframe.N))
 
-    nb_components = sum([len(dataframe.vector_vars[var]) for var in selected_variables])
+    # Data columns (components) of the selected variables, one panel each
+    columns = [component for var in selected_variables
+               for (component, _) in dataframe.vector_vars[var]]
+    axes = np.atleast_1d(axes)
 
-    for j in range(nb_components):
+    for j, column in enumerate(columns):
 
         ax = axes[j]
-        dataseries = data[:, j]
+        dataseries = data[:, column]
 
-        if missing_flag is not None:
-            dataseries_nomissing = np.ma.masked_where(
-                dataseries == missing_flag, dataseries
-            )
-        else:
-            dataseries_nomissing = np.ma.masked_where(
-                np.zeros(dataseries.shape), dataseries
-            )
-
+        # Missing values are NaN in the dataframe
+        dataseries_nomissing = np.ma.masked_invalid(dataseries)
 
         if mask is not None:
-            maskseries = mask[:, j]
+            maskseries = mask[:, column]
 
             maskdata = np.ma.masked_where(maskseries, dataseries_nomissing)
 
@@ -288,7 +371,7 @@ def plot_timeseries(
         dataframe.values yielding a np array of shape (observations T,
         variables N) and optionally a mask of the same shape.
     save_name : str, optional (default: None)
-        Name of figure file to save figure. If None, figure is shown in window.
+        Name of figure file to save figure. If None, the figure is not saved.
     fig_axes : subplots instance, optional (default: None)
         Figure and axes instance. If None they are created as
         fig, axes = pyplot.subplots(N,...)
@@ -299,7 +382,7 @@ def plot_timeseries(
         Units of variables.
     time_label : str, optional (default: '')
         Label of time axis.
-    grey_masked_samples : bool, optional (default: False)
+    grey_masked_samples : {False, 'fill', 'data'}, optional (default: False)
         Whether to mark masked samples by grey fills ('fill') or grey data
         ('data').
     show_meanline : bool, optional (default: False)
@@ -308,7 +391,7 @@ def plot_timeseries(
         Linewidth.
     skip_ticks_data_x : int, optional (default: 1)
         Skip every other tickmark.
-    skip_ticks_data_y : int, optional (default: 2)
+    skip_ticks_data_y : int, optional (default: 1)
         Skip every other tickmark.
     label_fontsize : int, optional (default: 10)
         Fontsize of variable labels.
@@ -322,6 +405,9 @@ def plot_timeseries(
         In case of multiple datasets in dataframe, plot this one.
     selected_variables : list, optional (default: None)
         List of variables which to plot.
+    adjust_plot : bool, optional (default: True)
+        Whether to apply axis/label adjustments (ticks, spines, labels) to the
+        figure before returning it.
     """
 
     var_names = dataframe.var_names
@@ -344,10 +430,13 @@ def plot_timeseries(
     else:
         fig, axes = fig_axes
 
+    # pyplot.subplots returns a single axis for one panel
+    axes_list = np.atleast_1d(axes)
+
     if adjust_plot:
         for i in range(nb_components):
 
-            ax = axes[i]
+            ax = axes_list[i]
 
             if (i == nb_components - 1):
                 _make_nice_axes(
@@ -365,11 +454,12 @@ def plot_timeseries(
 
             # trans = transforms.blended_transform_factory(fig.transFigure, ax.transAxes)
             if i in N_index:
-                if var_units[N_index.index(i)]:
-                    ax.set_ylabel(r"%s [%s]" % (var_names[N_index.index(i)], var_units[N_index.index(i)]),
+                var = selected_variables[N_index.index(i)]
+                if var_units[var]:
+                    ax.set_ylabel(r"%s [%s]" % (var_names[var], var_units[var]),
                                   fontsize=label_fontsize)
                 else:
-                    ax.set_ylabel(r"%s" % (var_names[N_index.index(i)]), fontsize=label_fontsize)
+                    ax.set_ylabel(r"%s" % (var_names[var]), fontsize=label_fontsize)
 
             ax.tick_params(axis='both', which='major', labelsize=tick_label_size)
             # ax.tick_params(axis='both', which='minor', labelsize=tick_label_size)
@@ -435,7 +525,7 @@ def plot_lagfuncs(val_matrix,
 
 class setup_matrix:
     """Create matrix of lag function panels.
-    Class to setup figure object. The function add_lagfuncs(...) allows to plot
+    Class to set up figure object. The function add_lagfuncs(...) allows to plot
     the val_matrix of shape (N, N, tau_max+1). Multiple lagfunctions can be
     overlaid for comparison.
 
@@ -467,7 +557,7 @@ class setup_matrix:
         Fontsize of tick labels.
     x_base : float, optional (default: 1.)
         x-tick intervals to show.
-    y_base : float, optional (default: .4)
+    y_base : float, optional (default: 0.5)
         y-tick intervals to show.
     plot_gridlines : bool, optional (default: False)
         Whether to show a grid.
@@ -638,7 +728,7 @@ class setup_matrix:
             Matrix of significance thresholds. Must be of same shape as
             val_matrix.
         conf_matrix : array-like, optional (default: None)
-            Matrix of shape (, N, tau_max+1, 2) containing confidence bounds.
+            Matrix of shape (N, N, tau_max+1, 2) containing confidence bounds.
         color : str, optional (default: 'black')
             Line color.
         label : str
@@ -803,7 +893,7 @@ class setup_matrix:
             for ij in list(self.axes_dict):
                 i = ij[0]
                 j = ij[1]
-                self.axes_dict[(i, j)].set_xticklabels(self.lag_array[:: self.x_base])
+                self.axes_dict[(i, j)].set_xticklabels(self.lag_array[:: int(self.x_base)])
 
         if name is not None:
             self.fig.savefig(name)
@@ -840,7 +930,7 @@ def plot_scatterplots(dataframe,
     Returns
     -------
     matrix : object
-        Further scatter plot can be overlaid using the
+        Further scatter plots can be overlaid using the
         matrix.add_scatterplot function.
     """
 
@@ -856,7 +946,7 @@ def plot_scatterplots(dataframe,
 
 class setup_scatter_matrix:
     """Create matrix of scatter plot panels.
-    Class to setup figure object. The function add_scatterplot allows to plot
+    Class to set up figure object. The function add_scatterplot allows to plot
     scatterplots of variables in the dataframe. Multiple scatter plots can be
     overlaid for comparison.
 
@@ -963,8 +1053,7 @@ class setup_scatter_matrix:
                         True,
                         which="major",
                         color="black",
-                        linestyle="dotted",
-                        dashes=(1, 1),
+                        linestyle=(0, (1, 1)),
                         linewidth=0.05,
                         zorder=-5,
                     )
@@ -1004,7 +1093,7 @@ class setup_scatter_matrix:
             Marker.
         markersize : int, optional (default: 5)
             Marker size.
-        alpha : float, optional (default: 1.)
+        alpha : float, optional (default: 0.2)
             Opacity.
         selected_dataset : int, optional (default: 0)
             In case of multiple datasets in dataframe, plot this one.
@@ -1032,8 +1121,9 @@ class setup_scatter_matrix:
                     lag = 0
             else:
                 lag = matrix_lags[i,j]
-            x = np.copy(data[:T-lag, i])
-            y = np.copy(data[lag:, j])
+            # float arrays, since masked samples are set to NaN
+            x = np.array(data[:T-lag, i], dtype='float64')
+            y = np.array(data[lag:, j], dtype='float64')
             if dataframe.mask is not None:
                 x[mask[:T-lag, i]==1] = np.nan
                 y[mask[lag:, j]==1] = np.nan
@@ -1071,7 +1161,7 @@ class setup_scatter_matrix:
             i = ij[0]
             j = ij[1]
 
-            leg = self.axes_dict[(i, j)].legend(
+            self.axes_dict[(i, j)].legend(
                 # loc="upper left",
                 ncol=1,
                 # bbox_to_anchor=(1.05, 0.0, 0.1, 1.0),
@@ -1192,7 +1282,7 @@ def plot_densityplots(dataframe,
 
 class setup_density_matrix:
     """Create matrix of density plot panels.
-    Class to setup figure object. The function add_densityplot allows to plot
+    Class to set up figure object. The function add_densityplot allows to plot
     density plots of variables in the dataframe. 
 
     Further density plots can be overlaid using the matrix.add_densityplot 
@@ -1207,7 +1297,7 @@ class setup_density_matrix:
     figsize : tuple of floats, optional (default: None)
         Figure size if new figure is created. If None, default pyplot figsize
         is used.
-    label_space_left : float, optional (default: 0.1)
+    label_space_left : float, optional (default: 0.15)
         Fraction of horizontal figure space to allocate left of plot for labels.
     label_space_top : float, optional (default: 0.05)
         Fraction of vertical figure space to allocate top of plot for labels.
@@ -1323,7 +1413,8 @@ class setup_density_matrix:
         snskdeplot_args = {'cmap':'Greys'},
         snskdeplot_diagonal_args = {},
         selected_dataset=0,
-        show_marginal_densities_on_diagonal=True
+        show_marginal_densities_on_diagonal=True,
+        categorical=None,
     ):
         """Add density function plot.
 
@@ -1350,6 +1441,14 @@ class setup_density_matrix:
             In case of multiple datasets in dataframe, plot this one.
         show_marginal_densities_on_diagonal : bool, optional (default: True)
             Flag to show marginal densities on the diagonal of the density plots
+        categorical : array-like, optional (default: None)
+            Boolean array of shape (N,) flagging which variables are
+            categorical/discrete. If None, it is inferred from
+            dataframe.data_type (a variable is treated as categorical if all of
+            its samples are flagged discrete); if that is also None, all
+            variables are treated as continuous. Categorical marginals are shown
+            as normalized bar plots, categorical-vs-categorical panels as joint
+            frequency heatmaps, and mixed panels as conditional densities.
         """
 
         # Use seaborn for this one
@@ -1369,6 +1468,19 @@ class setup_density_matrix:
 
         T, dim = data.shape
 
+        # Determine which variables are categorical/discrete. Priority:
+        # explicit `categorical` argument, then dataframe.data_type
+        # (0 = continuous, 1 = discrete), else all continuous. A variable is
+        # treated as categorical if all of its samples are flagged discrete.
+        if categorical is not None:
+            is_categorical = np.asarray(categorical, dtype=bool)
+            if is_categorical.shape != (dim,):
+                raise ValueError("categorical must have shape (N,)")
+        elif getattr(dataframe, "data_type", None) is not None:
+            is_categorical = dataframe.data_type[selected_dataset].astype(bool).all(axis=0)
+        else:
+            is_categorical = np.zeros(dim, dtype=bool)
+
         # if label is not None:
         self.labels.append((label, label_color))
 
@@ -1383,8 +1495,9 @@ class setup_density_matrix:
                     lag = 0
             else:
                 lag = matrix_lags[i,j]
-            x = np.copy(data[:T-lag, i])
-            y = np.copy(data[lag:, j])
+            # float arrays, since masked samples are set to NaN
+            x = np.array(data[:T-lag, i], dtype='float64')
+            y = np.array(data[lag:, j], dtype='float64')
             # Data is set to NaN in dataframe init already
             # if dataframe.missing_flag is not None:
             #     x[x==dataframe.missing_flag] = np.nan
@@ -1393,22 +1506,84 @@ class setup_density_matrix:
                 x[mask[:T-lag, i]==1] = np.nan
                 y[mask[lag:, j]==1] = np.nan
 
+            cat_i = is_categorical[i]
+            cat_j = is_categorical[j]
+
             if i == j and show_marginal_densities_on_diagonal:
-                sns.kdeplot(x,
-                    color = label_color,
-                    # label=r"$\tau{=}%d$" %lag,
-                    **snskdeplot_diagonal_args,
-                    ax = ax)
+                xv = x[~np.isnan(x)]
+                if cat_i:
+                    # Categorical marginal: normalized bar plot of category
+                    # frequencies rather than a (meaningless) smoothed density.
+                    # Only forward kwargs that ax.bar understands; kdeplot-
+                    # specific ones (bw_adjust, fill, cut, ...) are dropped.
+                    vals, counts = np.unique(xv, return_counts=True)
+                    ax.bar(vals, counts / counts.sum(),
+                        color=label_color,
+                        width=0.8,
+                        **_filter_bar_kwargs(snskdeplot_diagonal_args))
+                    ax.set_xticks(vals)
+                    ax.set_xticklabels(["%g" % v for v in vals])
+                else:
+                    sns.kdeplot(xv,
+                        color = label_color,
+                        # label=r"$\tau{=}%d$" %lag,
+                        **snskdeplot_diagonal_args,
+                        ax = ax)
                 ax.set_ylabel("")
                 # ax.yaxis.set_ticks_position("none")
                 # ax.yaxis.set_ticklabels([])
             else:
-                sns.kdeplot(x=y, y=x,        # NEW: inverted to match rows/columns
-                    #label=r"$\tau{=}%d$" %lag,
-                    **snskdeplot_args,
-                    # fill=True,
-                    # alpha=0.3,
-                    ax = ax)
+                valid = ~(np.isnan(x) | np.isnan(y))
+                xv = x[valid]
+                yv = y[valid]
+                cmap = snskdeplot_args.get("cmap", "Greys")
+                if not cat_i and not cat_j:
+                    # Continuous vs continuous: 2D KDE (original behaviour).
+                    sns.kdeplot(x=yv, y=xv,   # inverted to match rows/columns
+                        #label=r"$\tau{=}%d$" %lag,
+                        **snskdeplot_args,
+                        # fill=True,
+                        # alpha=0.3,
+                        ax = ax)
+                elif cat_i and cat_j:
+                    # Categorical vs categorical: heatmap of joint frequencies,
+                    # one cell per pair of levels. As for the continuous
+                    # panels, the column variable j is on the x-axis and the
+                    # row variable i on the y-axis.
+                    ux, xi = np.unique(xv, return_inverse=True)
+                    uy, yi = np.unique(yv, return_inverse=True)
+                    H = np.zeros((len(ux), len(uy)))
+                    np.add.at(H, (xi, yi), 1)
+                    if H.sum() > 0:
+                        H = H / H.sum()
+                    ax.imshow(H, origin="lower", aspect="auto",
+                        extent=[-0.5, len(uy) - 0.5, -0.5, len(ux) - 0.5],
+                        cmap=cmap)
+                    ax.set_xticks(np.arange(len(uy)))
+                    ax.set_xticklabels(["%g" % v for v in uy])
+                    ax.set_yticks(np.arange(len(ux)))
+                    ax.set_yticklabels(["%g" % v for v in ux])
+                else:
+                    # Mixed: conditional density of the continuous variable
+                    # for each level of the categorical variable. The
+                    # continuous values are on the x-axis if j is continuous
+                    # and on the y-axis if i is continuous.
+                    if cat_i:
+                        # i (rows) categorical, j (columns) continuous
+                        for level in np.unique(xv):
+                            sel = yv[xv == level]
+                            if sel.size > 1:
+                                sns.kdeplot(x=sel, ax=ax,
+                                    label="%g" % level,
+                                    **snskdeplot_diagonal_args)
+                    else:
+                        # j (columns) categorical, i (rows) continuous
+                        for level in np.unique(yv):
+                            sel = xv[yv == level]
+                            if sel.size > 1:
+                                sns.kdeplot(y=sel, ax=ax,
+                                    label="%g" % level,
+                                    **snskdeplot_diagonal_args)
 
     def adjustfig(self, name=None, show_labels=True):
         """Adjust matrix figure.
@@ -1417,6 +1592,8 @@ class setup_density_matrix:
         ----------
         name : str, optional (default: None)
             File name. If None, figure is shown in window.
+        show_labels : bool, optional (default: True)
+            Whether to draw the legends (lags and datasets).
         """
 
         # Trick to plot legends
@@ -1444,7 +1621,7 @@ class setup_density_matrix:
                             label=r"$\tau{=}%d$" %lag,
                     )
                 # print('here')
-                leg = self.axes_dict[(i, j)].legend(
+                self.axes_dict[(i, j)].legend(
                     # loc="best",
                     ncol=1,
                     # bbox_to_anchor=(1.05, 0.0, 0.1, 1.0),
@@ -1555,8 +1732,9 @@ def _draw_network_with_curved_edges(
         transform='data',
         node_classification=None,
         max_lag=0,
+        link_colors=None,
 ):
-    """Function to draw a network from networkx graph instance.
+    """Function to draw a network from a _DiGraph graph instance.
     Various attributes are used to specify the graph's properties.
     This function is just a beta-template for now that can be further
     customized.
@@ -1565,7 +1743,7 @@ def _draw_network_with_curved_edges(
     if transform == 'data':
         transform = ax.transData
 
-    from matplotlib.patches import FancyArrowPatch, Circle, Ellipse
+    from matplotlib.patches import FancyArrowPatch, Ellipse
 
     ax.spines["left"].set_color("none")
     ax.spines["right"].set_color("none")
@@ -1589,15 +1767,8 @@ def _draw_network_with_curved_edges(
         outer_edge=True,
     ):
 
-        # avoiding attribute error raised by changes in networkx
-        if hasattr(G, "node"):
-            # works with networkx 1.10
-            n1 = G.node[u]["patch"]
-            n2 = G.node[v]["patch"]
-        else:
-            # works with networkx 2.4
-            n1 = G.nodes[u]["patch"]
-            n2 = G.nodes[v]["patch"]
+        n1 = G.nodes[u]["patch"]
+        n2 = G.nodes[v]["patch"]
 
         # print("+++++++++++++++++++++++==cmap_links ", cmap_links)
         if outer_edge:
@@ -1695,11 +1866,16 @@ def _draw_network_with_curved_edges(
 
             linestyle = 'solid' #d.get("inner_edge_style")
 
+        # Colors given for individual links override the color map
+        if link_colors is not None:
+            link_color = link_colors.get((u, v), link_colors.get((v, u)))
+            if link_color is not None:
+                facecolor = link_color
+
         coor1 = n1.center
         coor2 = n2.center
 
         marker_size = width ** 2
-        figuresize = fig.get_size_inches()
 
         # print("COLOR ", facecolor)
         # print(u, v, outer_edge, "outer ", d.get("outer_edge_type"),  "inner ",  d.get("inner_edge_type"), width, arrowstyle, linestyle)
@@ -2235,7 +2411,6 @@ def _draw_network_with_curved_edges(
 
     # Collect all edge weights to get color scale
     all_links_weights = []
-    all_links_edge_weights = []
     for (u, v, d) in G.edges(data=True):
         if u != v:
             if d["outer_edge"] and d["outer_edge_color"] is not None:
@@ -2249,7 +2424,7 @@ def _draw_network_with_curved_edges(
         if links_vmax is None:
             links_vmax = np.array(all_links_weights).max()
         data_to_rgb_links = pyplot.cm.ScalarMappable(
-            norm=None, cmap=pyplot.get_cmap(cmap_links)
+            norm=None, cmap=_get_cmap(cmap_links)
         )
         data_to_rgb_links.set_array(np.array(all_links_weights))
         data_to_rgb_links.set_clim(vmin=links_vmin, vmax=links_vmax)
@@ -2266,10 +2441,6 @@ def _draw_network_with_curved_edges(
             #     ],
             #     frameon=False,
             # )
-            bbox_ax = ax.get_position()
-            width = bbox_ax.xmax-bbox_ax.xmin
-            height = bbox_ax.ymax-bbox_ax.ymin
-            # print(bbox_ax.xmin, bbox_ax.xmax, bbox_ax.ymin, bbox_ax.ymax) 
             # cax_e = fig.add_axes(
             #     [
             #         bbox_ax.xmax - width*0.45,
@@ -2321,7 +2492,6 @@ def _draw_network_with_curved_edges(
 
         else:
             node_sizes[ring] = standard_size
-    max_sizes = node_sizes.max(axis=1)
     total_max_size = node_sizes.sum(axis=0).max()
     node_sizes /= total_max_size
     node_sizes *= standard_size
@@ -2364,7 +2534,7 @@ def _draw_network_with_curved_edges(
             else:
                 cmap = standard_cmap
             data_to_rgb = pyplot.cm.ScalarMappable(
-                norm=None, cmap=pyplot.get_cmap(cmap)
+                norm=None, cmap=_get_cmap(cmap)
             )
             data_to_rgb.set_array(color_data)
             data_to_rgb.set_clim(vmin=vmin, vmax=vmax)
@@ -2376,7 +2546,6 @@ def _draw_network_with_curved_edges(
                 # ax.get_subplotspec().get_position(ax.figure).bounds[1]+0.05, 0.025, 0.35], frameon=False) #
                 # setup colorbar axes.
                 # setup colorbar axes.
-                bbox_ax = ax.get_position()
                 # print(bbox_ax.xmin, bbox_ax.xmax, bbox_ax.ymin, bbox_ax.ymax) 
                 cax_n = ax.inset_axes(
                     [
@@ -2414,7 +2583,7 @@ def _draw_network_with_curved_edges(
             if type(node_alpha) == dict:
                 alpha = node_alpha[n]
             else:
-                alpha = 1.0
+                alpha = node_alpha
 
             if special_nodes is not None:
                 if n in special_nodes:
@@ -2434,6 +2603,7 @@ def _draw_network_with_curved_edges(
                 clip_on=False,
                 facecolor=color_here,
                 edgecolor=color_here,
+                alpha=alpha,
                 zorder=-ring - 1 + 2,
                 transform=transform,
             )
@@ -2470,13 +2640,7 @@ def _draw_network_with_curved_edges(
                 ax.add_patch(c_wide)
 
 
-            # avoiding attribute error raised by changes in networkx
-            if hasattr(G, "node"):
-                # works with networkx 1.10
-                G.node[n]["patch"] = c
-            else:
-                # works with networkx 2.4
-                G.nodes[n]["patch"] = c
+            G.nodes[n]["patch"] = c
 
             if ring == 0:
                 ax.text(
@@ -2558,7 +2722,8 @@ def plot_graph(
     inner_edge_style="dashed",
     link_matrix=None,
     special_nodes=None,
-    show_autodependency_lags=False
+    show_autodependency_lags=False,
+    link_colors=None,
 ):
     """Creates a network plot.
     
@@ -2573,8 +2738,8 @@ def plot_graph(
 
     Parameters
     ----------
-    graph : string or bool array-like, optional (default: None)
-        Either string matrix providing graph or bool array providing only adjacencies
+    graph : string or bool array-like
+        Either string matrix providing graph or bool array providing only adjacencies.
         Must be of same shape as val_matrix. 
     val_matrix : array_like
         Matrix of shape (N, N, tau_max+1) containing test statistic values.
@@ -2585,7 +2750,7 @@ def plot_graph(
     figsize : tuple
         Size of figure.
     save_name : str, optional (default: None)
-        Name of figure file to save figure. If None, figure is shown in window.
+        Name of figure file to save figure. If None, (fig, ax) is returned.
     link_colorbar_label : str, optional (default: 'MCI')
         Test statistic label.
     node_colorbar_label : str, optional (default: 'auto-MCI')
@@ -2601,7 +2766,7 @@ def plot_graph(
         coordinates could have been transformed before for basemap plots. You can
         also add a key 'transform':ccrs.PlateCarree() in order to plot graphs on 
         a map using cartopy.
-    arrow_linewidth : float, optional (default: 30)
+    arrow_linewidth : float, optional (default: 8)
         Linewidth.
     vmin_edges : float, optional (default: -1)
         Link colorbar scale lower bound.
@@ -2611,21 +2776,22 @@ def plot_graph(
         Link tick mark interval.
     cmap_edges : str, optional (default: 'RdBu_r')
         Colormap for links.
-    vmin_nodes : float, optional (default: 0)
+    vmin_nodes : float, optional (default: -1)
         Node colorbar scale lower bound.
     vmax_nodes : float, optional (default: 1)
         Node colorbar scale upper bound.
     node_ticks : float, optional (default: 0.4)
         Node tick mark interval.
-    cmap_nodes : str, optional (default: 'OrRd')
-        Colormap for links.
-    node_size : int, optional (default: 0.3)
+    cmap_nodes : str, optional (default: 'RdBu_r')
+        Colormap for nodes.
+    node_size : float, optional (default: 0.3)
         Node size.
     node_aspect : float, optional (default: None)
-        Ratio between the heigth and width of the varible nodes.
+        Ratio of the width to the height of the variable nodes (if None,
+        the nodes are circles).
     arrowhead_size : int, optional (default: 20)
-        Size of link arrow head. Passed on to FancyArrowPatch object.
-    curved_radius, float, optional (default: 0.2)
+        Currently not used.
+    curved_radius : float, optional (default: 0.2)
         Curvature of links. Passed on to FancyArrowPatch object.
     label_fontsize : int, optional (default: 10)
         Fontsize of colorbar labels.
@@ -2633,7 +2799,7 @@ def plot_graph(
         Opacity.
     node_label_size : int, optional (default: 10)
         Fontsize of node labels.
-    link_label_fontsize : int, optional (default: 6)
+    link_label_fontsize : int, optional (default: 10)
         Fontsize of link labels.
     tick_label_size : int, optional (default: 6)
         Fontsize of tick labels.
@@ -2641,8 +2807,23 @@ def plot_graph(
         Optional specification of lags overwriting np.arange(0, tau_max+1)
     show_colorbar : bool
         Whether to show colorbars for links and nodes.
+    inner_edge_style : str, optional (default: 'dashed')
+        Currently not used; contemporaneous links are drawn as solid lines.
+    link_matrix : array-like, optional (default: None)
+        Deprecated and replaced by graph. If passed, a ValueError is raised.
+    special_nodes : dict, optional (default: None)
+        Dictionary of form {(i, -tau): color, ...} assigning special colors to
+        individual nodes. If None, nodes are colored by their auto-dependency.
     show_autodependency_lags : bool (default: False)
-        Shows significant autodependencies for a node.
+        Writes the lags of the autodependencies (links of a variable to its
+        own past) under each node. Otherwise autodependencies are only shown
+        by the node color, which needs val_matrix. Use this option to see them
+        in a plot of a graph without values, e.g., a true graph.
+    link_colors : dict, optional (default: None)
+        Dictionary of form {(i, j): color, ...} assigning colors to the links
+        between variables i and j (in either direction and at all lags),
+        overriding the color map of val_matrix. Used, e.g., by
+        ``tigramite.gldf`` to label links that change between regimes.
     """
 
     if link_matrix is not None:
@@ -2678,7 +2859,6 @@ def plot_graph(
 
     N, N, dummy = graph.shape
     tau_max = dummy - 1
-    max_lag = tau_max + 1
 
     if np.count_nonzero(graph != "") == np.count_nonzero(
         np.diagonal(graph) != ""
@@ -2707,9 +2887,9 @@ def plot_graph(
 
     # net = _get_absmax(link_matrix != "")
     net = np.any(link_matrix_upper != "", axis=2)
-    G = nx.DiGraph(net)
+    G = _DiGraph(net)
     
-    # This handels Graphs with no links.
+    # This handles Graphs with no links.
     # nx.draw(G, alpha=0, zorder=-10)
 
     node_color = list(np.zeros(N))
@@ -2837,7 +3017,7 @@ def plot_graph(
 
             if show_autodependency_lags:
                 autodep_sig_lags[u] = "\n\n\n" + ",".join(str(i) for i in (np.where(link_matrix_upper[u, v, 1:] != "")[0] + 1).tolist())
-                # Lags upto tau_max
+                # Lags up to tau_max
                 #autodep_lags = np.argsort(val_matrix[u, v][1:])[::-1]
                 #autodep_lags += 1
                 #autodeplags[u] = "\n\n\n" + ",".join(str(i) for i in autodep_lags.tolist())
@@ -2864,7 +3044,7 @@ def plot_graph(
         all_strengths = [0.0]
 
     if node_pos is None:
-        pos = nx.circular_layout(deepcopy(G))
+        pos = _circular_layout(N)
     else:
         pos = {}
         for i in range(N):
@@ -2927,32 +3107,19 @@ def plot_graph(
         special_nodes=special_nodes,
         autodep_sig_lags=autodep_sig_lags,
         show_autodependency_lags=show_autodependency_lags,
-        transform=transform
+        transform=transform,
+        link_colors=link_colors,
     )
 
     if save_name is not None:
-        pyplot.savefig(save_name, dpi=300)
+        fig.savefig(save_name, dpi=300)
     else:
         return fig, ax
 
 
 def _reverse_patt(patt):
     """Inverts a link pattern"""
-
-    if patt == "":
-        return ""
-
-    left_mark, middle_mark, right_mark = patt[0], patt[1], patt[2]
-    if left_mark == "<":
-        new_right_mark = ">"
-    else:
-        new_right_mark = left_mark
-    if right_mark == ">":
-        new_left_mark = "<"
-    else:
-        new_left_mark = right_mark
-
-    return new_left_mark + middle_mark + new_right_mark
+    return reverse_link(patt)
 
     # if patt in ['---', 'o--', '--o', 'o-o', '']:
     #     return patt[::-1]
@@ -3041,7 +3208,7 @@ def _check_matrices(graph, val_matrix, link_width, link_attribute):
                 if graph[i, j, 0] != _reverse_patt(graph[j, i, 0]):
                     raise ValueError(
                         "graph needs to have consistent lag-zero links, but "
-                        " graph[%d,%d,0]=%s and graph[%d,%d,0]=%s)" %(i, j, graph[i, j, 0], j, i, graph[j, i, 0])
+                        "graph[%d,%d,0]=%s and graph[%d,%d,0]=%s" %(i, j, graph[i, j, 0], j, i, graph[j, i, 0])
                     )
                 if (
                     val_matrix is not None
@@ -3132,8 +3299,8 @@ def plot_time_series_graph(
 
     Parameters
     ----------
-    graph : string or bool array-like, optional (default: None)
-        Either string matrix providing graph or bool array providing only adjacencies
+    graph : string or bool array-like
+        Either string matrix providing graph or bool array providing only adjacencies.
         Either of shape (N, N, tau_max + 1) or as auxiliary graph of dims 
         (N, N, tau_max+1, tau_max+1) describing auxADMG. 
     val_matrix : array_like
@@ -3145,17 +3312,18 @@ def plot_time_series_graph(
     figsize : tuple
         Size of figure.
     save_name : str, optional (default: None)
-        Name of figure file to save figure. If None, figure is shown in window.
+        Name of figure file to save figure. If None, (fig, ax) is returned.
     link_colorbar_label : str, optional (default: 'MCI')
         Test statistic label.
     link_width : array-like, optional (default: None)
         Array of val_matrix.shape specifying relative link width with maximum
         given by arrow_linewidth. If None, all links have same width.
     link_attribute : array-like, optional (default: None)
-        Array of graph.shape specifying specific in drawing the graph (for internal use).
+        Array of graph.shape specifying specifics of drawing the graph (for internal use).
     order : list, optional (default: None)
-        order of variables from top to bottom.
-    arrow_linewidth : float, optional (default: 30)
+        order of variables from top to bottom: order[k] is the index of the
+        variable in row k.
+    arrow_linewidth : float, optional (default: 4)
         Linewidth.
     vmin_edges : float, optional (default: -1)
         Link colorbar scale lower bound.
@@ -3165,26 +3333,25 @@ def plot_time_series_graph(
         Link tick mark interval.
     cmap_edges : str, optional (default: 'RdBu_r')
         Colormap for links.
-    node_size : int, optional (default: 0.1)
+    node_size : float, optional (default: 0.1)
         Node size.
     node_aspect : float, optional (default: None)
-        Ratio between the heigth and width of the varible nodes.
+        Ratio of the width to the height of the variable nodes (if None,
+        the nodes are circles).
     arrowhead_size : int, optional (default: 20)
-        Size of link arrow head. Passed on to FancyArrowPatch object.
-    curved_radius, float, optional (default: 0.2)
+        Currently not used.
+    curved_radius : float, optional (default: 0.2)
         Curvature of links. Passed on to FancyArrowPatch object.
     label_fontsize : int, optional (default: 10)
         Fontsize of colorbar labels.
     alpha : float, optional (default: 1.)
         Opacity.
-    node_label_size : int, optional (default: 10)
-        Fontsize of node labels.
-    link_label_fontsize : int, optional (default: 6)
-        Fontsize of link labels.
     tick_label_size : int, optional (default: 6)
         Fontsize of tick labels.
     inner_edge_style : string, optional (default: 'dashed')
-        Style of inner_edge contemporaneous links.
+        Currently not used; contemporaneous links are drawn as solid lines.
+    link_matrix : array-like, optional (default: None)
+        Deprecated and replaced by graph. If passed, a ValueError is raised.
     special_nodes : dict
         Dictionary of format {(i, -tau): 'blue', ...} to color special nodes.
     node_classification : dict or None (default: None)
@@ -3193,6 +3360,10 @@ def plot_time_series_graph(
         Options for the values are "system", "time_context", "space_context", "time_dummy", or "space_dummy".
         Space_contexts and dummy nodes need to be represented as a single node in the time series graph.
         In case no value is supplied all nodes are treated as system nodes, i.e. are plotted in a time-resolved manner.
+    standard_color_links : str, optional (default: 'black')
+        Default color of links that are not colored by val_matrix.
+    standard_color_nodes : str, optional (default: 'lightgrey')
+        Default color of nodes.
     """
 
     if link_matrix is not None:
@@ -3225,6 +3396,9 @@ def plot_time_series_graph(
         max_lag = tau_max + 1
 
     if np.count_nonzero(graph == "") == graph.size:
+        # dummy link for the layout of an empty graph; in a copy, to leave
+        # the graph of the caller unchanged
+        graph = graph.copy()
         if graph.ndim == 4:
             graph[0, 1, 0, 0] = "---"
         else:
@@ -3307,7 +3481,7 @@ def plot_time_series_graph(
                     ]
 
 
-    G = nx.DiGraph(tsg)
+    G = _DiGraph(tsg)
 
     if special_nodes is not None:
         special_nodes_tsg = {}
@@ -3405,7 +3579,8 @@ def plot_time_series_graph(
     pos = {}
     for n in range(N):
         for tau in range(max_lag):
-            pos[n * max_lag + tau] = pos_tmp[order[n] * max_lag + tau]
+            # order[n] is the variable in row n (from the top)
+            pos[order[n] * max_lag + tau] = pos_tmp[n * max_lag + tau]
 
     node_rings = {
         0: {"sizes": None, "color_array": None, "label": "", "colorbar": False,}
@@ -3494,7 +3669,7 @@ def plot_time_series_graph(
 
     # pyplot.tight_layout()
     if save_name is not None:
-        pyplot.savefig(save_name, dpi=300)
+        fig.savefig(save_name, dpi=300)
     else:
         return fig, ax
 
@@ -3537,7 +3712,7 @@ def plot_mediation_time_series_graph(
     Parameters
     ----------
     tsg_path_val_matrix : array_like
-        Matrix of shape (N*tau_max, N*tau_max) containing link weight values.
+        Matrix of shape (N*max_lag, N*max_lag) containing link weight values.
     path_node_array: array_like
         Array of shape (N,) containing node values.
     var_names : list, optional (default: None)
@@ -3553,11 +3728,12 @@ def plot_mediation_time_series_graph(
     node_colorbar_label : str, optional (default: 'MCE (node color)')
         Node colorbar label.
     link_width : array-like, optional (default: None)
-        Array of val_matrix.shape specifying relative link width with maximum
-        given by arrow_linewidth. If None, all links have same width.
+        Currently not used (only checked to be non-negative); all links have
+        the same width.
     order : list, optional (default: None)
-        order of variables from top to bottom.
-    arrow_linewidth : float, optional (default: 30)
+        order of variables from top to bottom: order[k] is the index of the
+        variable in row k.
+    arrow_linewidth : float, optional (default: 8)
         Linewidth.
     vmin_edges : float, optional (default: -1)
         Link colorbar scale lower bound.
@@ -3567,30 +3743,35 @@ def plot_mediation_time_series_graph(
         Link tick mark interval.
     cmap_edges : str, optional (default: 'RdBu_r')
         Colormap for links.
-    vmin_nodes : float, optional (default: 0)
+    vmin_nodes : float, optional (default: -1)
         Node colorbar scale lower bound.
     vmax_nodes : float, optional (default: 1)
         Node colorbar scale upper bound.
     node_ticks : float, optional (default: 0.4)
         Node tick mark interval.
-    cmap_nodes : str, optional (default: 'OrRd')
-        Colormap for links.
-    node_size : int, optional (default: 0.1)
+    cmap_nodes : str, optional (default: 'RdBu_r')
+        Colormap for nodes.
+    node_size : float, optional (default: 0.1)
         Node size.
     node_aspect : float, optional (default: None)
-        Ratio between the heigth and width of the varible nodes.
+        Ratio of the width to the height of the variable nodes (if None,
+        the nodes are circles).
     arrowhead_size : int, optional (default: 20)
-        Size of link arrow head. Passed on to FancyArrowPatch object.
-    curved_radius, float, optional (default: 0.2)
+        Currently not used.
+    curved_radius : float, optional (default: 0.2)
         Curvature of links. Passed on to FancyArrowPatch object.
-    label_fontsize : int, optional (default: 10)
+    label_fontsize : int, optional (default: 12)
         Fontsize of colorbar labels.
     alpha : float, optional (default: 1.)
         Opacity.
-    node_label_size : int, optional (default: 10)
+    node_label_size : int, optional (default: 12)
         Fontsize of node labels.
-    link_label_fontsize : int, optional (default: 6)
-        Fontsize of link labels.
+    tick_label_size : int, optional (default: 6)
+        Fontsize of tick labels.
+    standard_color_links : str, optional (default: 'black')
+        Default color of links that are not colored by val_matrix.
+    standard_color_nodes : str, optional (default: 'lightgrey')
+        Default color of nodes.
     """
     N = len(path_node_array)
     Nmaxlag = tsg_path_val_matrix.shape[0]
@@ -3633,9 +3814,8 @@ def plot_mediation_time_series_graph(
     # Define graph links by absolute maximum (positive or negative like for
     # partial correlation)
     tsg = tsg_path_val_matrix
-    tsg_attr = np.zeros((N * max_lag, N * max_lag))
 
-    G = nx.DiGraph(tsg)
+    G = _DiGraph(tsg)
 
     # node_color = np.zeros(N)
     # list of all strengths for color map
@@ -3701,7 +3881,8 @@ def plot_mediation_time_series_graph(
     pos = {}
     for n in range(N):
         for tau in range(max_lag):
-            pos[n * max_lag + tau] = pos_tmp[order[n] * max_lag + tau]
+            # order[n] is the variable in row n (from the top)
+            pos[order[n] * max_lag + tau] = pos_tmp[n * max_lag + tau]
 
     node_color = np.zeros(N * max_lag)
     for inet, n in enumerate(range(0, N * max_lag, max_lag)):
@@ -3803,7 +3984,7 @@ def plot_mediation_time_series_graph(
     # fig.subplots_adjust(left=0.1, right=.98, bottom=.25, top=.9)
     # savestring = os.path.expanduser(save_name)
     if save_name is not None:
-        pyplot.savefig(save_name)
+        fig.savefig(save_name)
     else:
         pyplot.show()
 
@@ -3879,7 +4060,7 @@ def plot_mediation_graph(
         coordinates could have been transformed before for basemap plots. You can
         also add a key 'transform':ccrs.PlateCarree() in order to plot graphs on 
         a map using cartopy.
-    arrow_linewidth : float, optional (default: 30)
+    arrow_linewidth : float, optional (default: 10)
         Linewidth.
     vmin_edges : float, optional (default: -1)
         Link colorbar scale lower bound.
@@ -3889,21 +4070,22 @@ def plot_mediation_graph(
         Link tick mark interval.
     cmap_edges : str, optional (default: 'RdBu_r')
         Colormap for links.
-    vmin_nodes : float, optional (default: 0)
+    vmin_nodes : float, optional (default: -1)
         Node colorbar scale lower bound.
     vmax_nodes : float, optional (default: 1)
         Node colorbar scale upper bound.
     node_ticks : float, optional (default: 0.4)
         Node tick mark interval.
-    cmap_nodes : str, optional (default: 'OrRd')
-        Colormap for links.
-    node_size : int, optional (default: 0.3)
+    cmap_nodes : str, optional (default: 'RdBu_r')
+        Colormap for nodes.
+    node_size : float, optional (default: 0.3)
         Node size.
     node_aspect : float, optional (default: None)
-        Ratio between the heigth and width of the varible nodes.
+        Ratio of the width to the height of the variable nodes (if None,
+        the nodes are circles).
     arrowhead_size : int, optional (default: 20)
-        Size of link arrow head. Passed on to FancyArrowPatch object.
-    curved_radius, float, optional (default: 0.2)
+        Currently not used.
+    curved_radius : float, optional (default: 0.2)
         Curvature of links. Passed on to FancyArrowPatch object.
     label_fontsize : int, optional (default: 10)
         Fontsize of colorbar labels.
@@ -3911,10 +4093,16 @@ def plot_mediation_graph(
         Opacity.
     node_label_size : int, optional (default: 10)
         Fontsize of node labels.
-    link_label_fontsize : int, optional (default: 6)
+    link_label_fontsize : int, optional (default: 10)
         Fontsize of link labels.
+    tick_label_size : int, optional (default: 6)
+        Fontsize of tick labels.
     lag_array : array, optional (default: None)
         Optional specification of lags overwriting np.arange(0, tau_max+1)
+    standard_color_links : str, optional (default: 'black')
+        Default color of links that are not colored by val_matrix.
+    standard_color_nodes : str, optional (default: 'lightgrey')
+        Default color of nodes.
     """
     val_matrix = path_val_matrix
 
@@ -3949,7 +4137,7 @@ def plot_mediation_graph(
     # val_matrix[np.abs(val_matrix) < sig_thres] = 0.
     graph = val_matrix != 0.0
     net = _get_absmax(val_matrix)
-    G = nx.DiGraph(net)
+    G = _DiGraph(net)
 
     node_color = np.zeros(N)
     # list of all strengths for color map
@@ -4025,9 +4213,9 @@ def plot_mediation_graph(
             else:
                 lags, sig_lags = [], []
             if lag_array is not None:
-                dic["label"] = str([lag_array[l] for l in lags if l in sig_lags])[1:-1].replace(" ", "")
+                dic["label"] = ",".join([str(lag_array[l]) for l in lags if l in sig_lags])
             else:
-                dic["label"] = str([l for l in lags if l in sig_lags])[1:-1].replace(" ", "")
+                dic["label"] = ",".join([str(l) for l in lags if l in sig_lags])
         else:
             # Node color is max of average autodependency
             node_color[u] = val_matrix[u, v][argmax]
@@ -4044,7 +4232,7 @@ def plot_mediation_graph(
         all_strengths = [0.0]
 
     if node_pos is None:
-        pos = nx.circular_layout(deepcopy(G))
+        pos = _circular_layout(N)
     #            pos = nx.spring_layout(deepcopy(G))
     else:
         pos = {}
@@ -4107,7 +4295,7 @@ def plot_mediation_graph(
     # fig.subplots_adjust(left=0.1, right=.9, bottom=.25, top=.95)
     # savestring = os.path.expanduser(save_name)
     if save_name is not None:
-        pyplot.savefig(save_name)
+        fig.savefig(save_name)
     else:
         pyplot.show()
 
@@ -4116,15 +4304,34 @@ def plot_mediation_graph(
 #  Functions to plot time series graphs from links including ancestors
 #
 def plot_tsg(links, X, Y, Z=None, anc_x=None, anc_y=None, anc_xy=None):
-    """Plots TSG that is input in format (N*max_lag, N*max_lag).
-    Compared to the tigramite plotting function here links
-    X^i_{t-tau} --> X^j_t can be missing for different t'. Helpful to
-    visualize the conditioned TSG.
+    """Plots the time series graph (TSG) of links and highlights the nodes
+    X, Y, Z and their ancestors. Helpful to visualize the conditioned TSG.
+
+    Parameters
+    ----------
+    links : dict
+        Dictionary of form {j:[((i, -tau), coeff, func),...], ...} defining
+        the time series graph.
+    X, Y : list of tuples
+        Nodes of the form [(var, -tau)] highlighted as X and Y.
+    Z : list of tuples, optional (default: None)
+        Conditioned nodes, highlighted separately.
+    anc_x, anc_y, anc_xy : list of tuples, optional (default: None)
+        Ancestors of X only, of Y only, and of both, highlighted separately.
+
     """
 
     def varlag2node(var, lag):
-        """Translate from (var, lag) notation to node in TSG.
-        lag must be <= 0.
+        """Translate from (var, time step) notation to node in TSG.
+
+        Parameters
+        ----------
+        var : int
+            Variable index.
+        lag : int
+            Time step index, from 0 (earliest) to max_lag - 1 (last time
+            step t).
+
         """
         return var * max_lag + lag
 
@@ -4217,7 +4424,7 @@ def plot_tsg(links, X, Y, Z=None, anc_x=None, anc_y=None, anc_xy=None):
 
     tsg = _links_to_tsg(links, max_lag=max_lag)
 
-    G = nx.DiGraph(tsg)
+    G = _DiGraph(tsg)
 
     figsize = (3, 3)
     link_colorbar_label = "MCI"
@@ -4410,15 +4617,15 @@ def write_csv(
     """Writes all links in a graph to a csv file.
     
     Format is each link in a row as 'Variable i', 'Variable j', 'Time lag of i', 'Link type i --- j',
-    with optional further columns for entries in [val_matrix link_attribute, link_width].
+    with optional further columns for entries in [val_matrix, link_attribute, link_width].
 
     Parameters
     ----------
-    graph : string or bool array-like, optional (default: None)
-        Either string matrix providing graph or bool array providing only adjacencies
+    graph : string or bool array-like
+        Either string matrix providing graph or bool array providing only adjacencies.
         Must be of same shape as val_matrix. 
     save_name : str
-        Name of figure file to save figure. If None, figure is shown in window.
+        Name of the csv file.
     val_matrix : array_like
         Matrix of shape (N, N, tau_max+1) containing test statistic values.
     var_names : list, optional (default: None)
@@ -4437,13 +4644,12 @@ def write_csv(
     N = len(graph)
 
     if val_matrix is None:
-        val_matrix_exists = false
+        val_matrix_exists = False
     else:
         val_matrix_exists = True
 
     if graph.ndim == 4:
-        raise ValueError("Time series graph of shape (N,N,tau_max+1,tau_max+1) cannot be represented by plot_graph,"
-                         " use plot_time_series_graph instead.")
+        raise ValueError("Time series graph of shape (N,N,tau_max+1,tau_max+1) cannot be written by write_csv.")
 
     if graph.ndim == 2:
         # If a non-time series (N,N)-graph is given, insert a dummy dimension
@@ -4477,259 +4683,10 @@ def write_csv(
             if tau > 0 or i <= j:
                 row = [str(var_names[i]), str(var_names[j]), f"{tau}", graph[i,j,tau]]
                 if val_matrix_exists:
-                    row.append(f"{val_matrix[i,j,tau]:.{digits}}")
+                    row.append(f"{float(val_matrix[i,j,tau]):.{digits}}")
                 if link_attribute is not None:
                     row.append(link_attribute[i,j,tau])
                 if link_width is not None:
-                    row.append(f"{link_width[i,j,tau]:.{digits}}")
+                    row.append(f"{float(link_width[i,j,tau]):.{digits}}")
 
                 writer.writerow(row)
-
-
-if __name__ == "__main__":
-
-    import sys
-    matplotlib.rc('xtick', labelsize=6) 
-    matplotlib.rc('ytick', labelsize=6) 
-
-    # Consider some toy data
-    import tigramite
-    import tigramite.toymodels.structural_causal_processes as toys
-    import tigramite.data_processing as pp
-    from tigramite.causal_effects import CausalEffects
-
-    graph = np.zeros((3,3,3), dtype='<U3')
-    graph[0,1,2] = "-->"
-    graph[0,1,1] = "-->"
-    graph[0,1,0] = "-->"; graph[1,0,0] = "<--"
-
-    plot_graph(graph=graph,
-        # val_matrix=val_matrix,
-        # figsize=(5, 5),
-        # var_names = ['Var %s' %i for i in range(len(graph))],
-        # arrow_linewidth=6,
-        # label_space_left = label_space_left,
-        # label_space_top = label_space_top,
-        # # network_lower_bound=network_lower_bound,
-        save_name="test.pdf"
-        )
-
-
-    # T = 1000
-    # def lin_f(x): return x
-    # auto_coeff = 0.3
-    # coeff = 1.
-    # links = {
-    #         0: [((0, -1), auto_coeff, lin_f)], 
-    #         1: [((1, -1), auto_coeff, lin_f), ((0, 0), coeff, lin_f)], 
-    #         2: [((2, -1), auto_coeff, lin_f), ((1, 0), coeff, lin_f)],
-    #         }
-    # data, nonstat = toys.structural_causal_process(links, T=T, 
-    #                             noises=None, seed=7)
-    # dataframe = pp.DataFrame(data, var_names=range(len(links)))
-
-    # links = {
-    #         0: [((0, -1), 1.5*auto_coeff, lin_f)], 
-    #         1: [((1, -1), 1.5*auto_coeff, lin_f), ((0, 0), 1.5*coeff, lin_f)], 
-    #         2: [((2, -1), 1.5*auto_coeff, lin_f), ((1, 0), 1.5*coeff, lin_f)],
-    #         }
-    # data2, nonstat = toys.structural_causal_process(links, T=T, 
-    #                             noises=None, seed=7)
-    # dataframe2 = pp.DataFrame(data2, var_names=range(len(links)))
-    # plot_densityplots(dataframe, name='test.pdf')
-
-    # N = len(links)
-
-
-    # parcorr = ParCorr(significance='analytic')
-    # pcmci = PCMCI(
-    #     dataframe=dataframe, 
-    #     cond_ind_test=parcorr,
-    #     verbosity=1)
-
-
-    # correlations = np.random.rand(3, 3, 5) - 0.5 #pcmci.get_lagged_dependencies(tau_max=20, val_only=True)['val_matrix']
-    # lag_func_matrix = plot_lagfuncs(val_matrix=correlations, setup_args={
-    #                     'label_space_left':0.05, 
-    #                                 'minimum': 0.0,
-    #                                 'maximum':.05,
-    #                                 'x_base':5, 
-    #                                 'y_base':.5})
-    # plt.show()
-
-    
-    # N = len(links)
-    # matrix = setup_density_matrix(N=N, var_names=dataframe.var_names)
-    # matrix.add_densityplot(dataframe=dataframe, 
-    #     # selected_dataset=0, 
-    #     **{
-    #     'label':'Weak',
-    #     'label_color':'blue',
-    #     "snskdeplot_args" : {'cmap':'Reds'},
-    #     }), #{'cmap':'Blues', 'alpha':0.3}})
-    # matrix.add_densityplot(dataframe=dataframe2, selected_dataset=0, 
-    #     **{'label':'Strong',
-    #     'label_color':'red',
-    #     "snskdeplot_args" : {'cmap':'Blues', 'alpha':0.3}})
-    # matrix.adjustfig(name='test.pdf')
-
-    # matrix = setup_scatter_matrix(N=dataframe.N, 
-    #     var_names=dataframe.var_names)
-    # matrix_lags = np.ones((3, 3)).astype('int')
-    # matrix.add_scatterplot(dataframe=dataframe, matrix_lags=matrix_lags,
-    #             label='ones', alpha=0.4)
-    # matrix_lags = 2*np.ones((3, 3)).astype('int')
-    # matrix.add_scatterplot(dataframe=dataframe, matrix_lags=matrix_lags, 
-    #     label='twos', color='red', alpha=0.4)
-
-    # matrix.savefig(name='scattertest.pdf')
-    
-
-    # pyplot.show()
-    # sys.exit(0)
-
-
-    # val_matrix = np.zeros((4, 4, 3))
-
-    # # Complete test case
-    # graph = np.zeros((3,3,2), dtype='<U3')
-    # val_matrix = 0.*np.random.rand(*graph.shape)
-    # val_matrix[:,:,0] = 0.2
-    # graph[:] = ""
-    # # graph[0, 1, 0] = "<-+"
-    # # graph[1, 0, 0] = "+->"
-    # graph[0, 0, 1] = "-->"
-    # graph[1, 1, 1] = "-->"
-
-    # graph[0, 1, 1] = "+->"
-    # # graph[1, 0, 1] = "o-o"
-
-    # graph[1, 2, 0] = "<->"
-    # graph[2, 1, 0] = "<->"
-
-    # graph[0, 2, 0] = "x-x"
-    # # graph[2, 0, 0] = "x-x"
-    # nolinks = np.zeros(graph.shape)
-    # # nolinks[range(4), range(4), 1] = 1
-
-    # # graph = graph[:2, :2, :]
-
-    # # fig, axes = pyplot.subplots(nrows=1, ncols=1, figsize=(6, 5))
-
-
-    # # import cartopy.crs as ccrs
-    # graph = np.ones((5, 5, 2), dtype='<U3')
-    # graph[:] = ""
-    # graph[3, :, 1] = '+->' 
-
-    # fig = pyplot.figure(figsize=(8, 6))
-    # fig = pyplot.figure(figsize=(10, 5))
-    # ax = fig.add_subplot(1, 1, 1, projection=ccrs.Mollweide())
-    # make the map global rather than have it zoom in to
-    # the extents of any plotted data
-    # ax.set_global()
-    # ax.stock_img()
-    # ax.coastlines()
-    # # ymax = 1.
-    # node_pos = {'x':np.linspace(0, ymax, graph.shape[0]), 'y':np.linspace(0, ymax, graph.shape[0]),}
-    # node_pos = {'x':np.array([10,-20,80,-50,80]),
-    #             'y':np.array([-10,70,60,-40,50]), 
-    #         'transform':ccrs.PlateCarree(), # t.PlateCarree()
-    #         }
-
-    # plot_time_series_graph(graph=graph,
-    #     # fig_ax = (fig, ax),
-    #     # val_matrix=val_matrix,
-    #     # figsize=(5, 5),
-    #     # var_names = ['Var %s' %i for i in range(len(graph))],
-    #     # arrow_linewidth=6,
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     # # network_lower_bound=network_lower_bound,
-    #     save_name="tsg_test.pdf"
-    #     )
-    # pyplot.tight_layout()
-
-    # network_lower_bound = 0.
-    # show_colorbar=True
-    # plot_graph(graph=graph,
-    #     fig_ax = (fig, ax),
-    #     node_pos = node_pos,
-    #     node_size = 20,
-    #     # val_matrix=val_matrix,
-    #     # figsize=(5, 5),
-    #     # var_names = ['Var %s' %i for i in range(len(graph))],
-    #     # arrow_linewidth=6,
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     # # network_lower_bound=network_lower_bound,
-    #     save_name="tsg_test.pdf"
-    #     )
-    # pyplot.tight_layout()
-    # axes[0,0].scatter(np.random.rand(100), np.random.rand(100))
-
-    # plot_graph(graph=graph,
-    #     fig_ax = (fig, axes[0,0]),
-    #     val_matrix=val_matrix,
-    #     # figsize=(5, 5),
-    #     var_names = ['Variable %s' %i for i in range(len(graph))],
-    #     arrow_linewidth=6,
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     # save_name="tsg_test.pdf"
-    #     )
-    # plot_graph(graph=graph,
-    #     fig_ax = (fig, axes[0,1]),
-    #     val_matrix=val_matrix,
-    #     var_names = ['Var %s' %i for i in range(len(graph))],
-    #     arrow_linewidth=6,
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     )
-    # plot_graph(graph=graph,
-    #     fig_ax = (fig, axes[1,0]),
-    #     val_matrix=val_matrix,
-    #     var_names = ['Var %s' %i for i in range(len(graph))],
-    #     arrow_linewidth=6,
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     )
-    # plot_graph(graph=graph,
-    #     fig_ax = (fig, axes[1,1]),
-    #     val_matrix=val_matrix,
-    #     var_names = ['Var %s' %i for i in range(len(graph))],
-    #     arrow_linewidth=6,
-    #     n
-    #     # label_space_left = label_space_left,
-    #     # label_space_top = label_space_top,
-    #     )
-    # # pyplot.subplots_adjust(wspace=0.3, hspace=0.2)
-    # pyplot.tight_layout()
-    # pyplot.savefig("test.pdf")
-
-    # def lin_f(x): return x
-
-    # links_coeffs = {0: [((0, -1), 0.3, lin_f)], #, ((1, -1), 0.5, lin_f)],
-    #             1: [((1, -1), 0.3, lin_f), ((0, 0), 0.7, lin_f), ((2, -1), 0.5, lin_f)],
-    #             2: [],
-    #             3: [((3, -1), 0., lin_f), ((2, 0), 0.6, lin_f),]
-    #             }
-    # graph = CausalEffects.get_graph_from_dict(links_coeffs, tau_max=None)
-
-    # val_matrix = np.random.randn(*graph.shape)
-    # val_matrix[:,:,0] = 0.
-    # write_csv(graph=graph,
-    #     val_matrix=val_matrix,
-    #     var_names=[r'$X^{%d}$' %i for i in range(graph.shape[0])],
-    #     link_width=np.ones(graph.shape),
-    #     link_attribute = np.ones(graph.shape, dtype='<U10'),
-    #     save_name='test.csv')
-
-    # # print(graph)
-    # X = [(0,-1)]
-    # Y = [(1,0)]
-    # causal_effects = CausalEffects(graph, graph_type='stationary_dag', X=X, Y=Y, S=None, 
-    #                                hidden_variables=[(2, 0), (2, -1), (2, -2)], 
-    #                                verbosity=0)
-
-    # pyplot.show()

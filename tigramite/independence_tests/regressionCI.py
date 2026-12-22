@@ -1,19 +1,67 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Tom Hochsprung <tom.hochsprung@dlr.de>, Jakob Runge <jakob@jakob-runge.com>
+# Authors: Tom Hochsprung, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 import numpy as np
 import warnings
 
-from scipy.stats import chi2, normaltest
+from scipy.stats import chi2, f as f_dist, normaltest
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn import metrics
 from sklearn.dummy import DummyClassifier
 
-import tigramite
-from tigramite.independence_tests.independence_tests_base import CondIndTest
+from tigramite.independence_tests.independence_tests_base import (
+    CondIndTest, _information_criterion)
+
+
+def _convert_to_one_hot(data, nb_classes):
+    """Convert an iterable of indices to one-hot encoded labels.
+
+    Parameters
+    ----------
+    data : iterable
+        Category labels.
+    nb_classes : int
+        Number of classes.
+    """
+    targets = np.array(data).reshape(-1).tolist()
+    # categories need to be mapped to 0, 1, ... in this function
+    s = sorted(set(targets))
+    targets = [s.index(i) for i in targets]
+    targets = np.array(targets)
+    return np.eye(nb_classes)[targets]
+
+
+def _one_hot_encode(X, var_type):
+    """A function that one-hot encodes all categorical components of X
+
+    Parameters
+    ----------
+    X : array of shape (T, dim)
+        Data whose categorical components are encoded.
+    var_type : array-like of shape (dim,)
+        1 for categorical and 0 for continuous components of X.
+    """
+
+    T, dim = X.shape
+    X_new = np.empty([T, 0])
+    # componentwise dummy-encoding (if necessary, otherwise, keep component as usual):
+    for i in range(0, len(var_type)):
+        if var_type[i] == 1:
+            nb_classes = len(set(X[:, i]))
+            X_new = np.hstack((X_new, _convert_to_one_hot(X[:, i].astype(int), nb_classes=nb_classes)))
+        elif var_type[i] == 0:
+            X_new = np.hstack((X_new, X[:, i].reshape((T, 1))))
+        else:
+            raise ValueError("data_type only allows entries in {0, 1}")
+    return X_new
+
+
+def _design_rank(X):
+    """Rank of the design matrix (X with an intercept column)."""
+    return int(np.linalg.matrix_rank(np.hstack((np.ones((X.shape[0], 1)), X))))
 
 
 class RegressionCI(CondIndTest):
@@ -25,10 +73,11 @@ class RegressionCI(CondIndTest):
     data." International journal of data science and analytics 6
     (2018): 19-30.
 
-    For linear regression RegressionCI implements a likelihood ratio test,
-    while the above employs a F-statistic. Furthermore, while our
-    implementation utilizes the Chi^2 null distribution, theirs uses the
-    F-distribution. 
+    For a continuous dependent variable the regressions are compared with
+    the F-test, as in the above reference, which is exact for Gaussian
+    errors also for few samples. For a categorical dependent variable the
+    likelihood ratio test with the Chi^2 null distribution is used, which is
+    valid asymptotically. 
 
     Assumes one-dimensional X, Y. But can be combined with PairwiseMultCI to
     obtain a test for multivariate X, Y.
@@ -39,7 +88,7 @@ class RegressionCI(CondIndTest):
     on certain criteria, X|YZ vs X|Z are compared. For that, the notion of
     the deviance is employed. If the fits of the respective regressions do
     not differ significantly (measured using the deviance), the null
-    hypotheses of conditional independence is "accepted". This approach
+    hypothesis of conditional independence is "accepted". This approach
     assumes that X and Y are univariate, and Z can be either empty,
     univariate or multivariate. Moreover, this approach works for all
     combinations of "discrete" and "continuous" X, Y and respective columns
@@ -63,7 +112,7 @@ class RegressionCI(CondIndTest):
     def __init__(self,
                  **kwargs):
         
-        # Setup the member variables
+        # Set up the member variables
         self._measure = 'regression_ci'
         self.two_sided = False
         self.residual_based = False
@@ -116,38 +165,23 @@ class RegressionCI(CondIndTest):
             test estimate.
         """
 
-        def convert_to_one_hot(data, nb_classes):
-            """Convert an iterable of indices to one-hot encoded labels."""
-            targets = np.array(data).reshape(-1).tolist()
-            # categories need to be mapped to 0, 1, ... in this function
-            s = sorted(set(targets))
-            targets = [s.index(i) for i in targets]
-            targets = np.array(targets)
-            return np.eye(nb_classes)[targets]
-
-        def do_componentwise_one_hot_encoding(X, var_type):
-            """A function that one-hot encodes all categorical components of X"""
-           
-            T, dim = X.shape
-            X_new = np.empty([T, 0])
-            # componentwise dummy-encoding (if necessary, otherwise, keep component as usual):
-            for i in range(0, len(var_type)):
-                if var_type[i] == 1:
-                    nb_classes = len(set(X[:, i]))
-                    X_new = np.hstack((X_new, convert_to_one_hot(X[:, i].astype(int), nb_classes=nb_classes)))
-                elif var_type[i] == 0:
-                    X_new = np.hstack((X_new, X[:, i].reshape((T, 1))))
-                else:
-                    raise ValueError("data_type only allows entries in {0, 1}")
-            return X_new
-
         def calc_deviance_logistic(X, y, var_type):
-            """Calculates the deviance (i.e., 2 * log-likelihood) for a multinomial logistic regression
+            """Calculates the deviance (i.e., -2 * log-likelihood) for a multinomial logistic regression
             (with standard regression assumptions)
+
+            Parameters
+            ----------
+            X : array of shape (T, dim)
+                Predictors.
+            y : array of shape (T,) or (T, 1)
+                Categorical target.
+            var_type : array-like of shape (dim,)
+                1 for categorical and 0 for continuous components of X.
+
             """
 
             # 1-hot-encode all categorical columns
-            X = do_componentwise_one_hot_encoding(X, var_type=var_type)
+            X = _one_hot_encode(X, var_type=var_type)
             y = np.ravel(y).astype('int')
             # do logistic regression, if y only contains one class, return zero.
             if len(np.unique(y)) < 2:
@@ -160,19 +194,32 @@ class RegressionCI(CondIndTest):
                 model.fit(X, y)
                 deviance = 2 * metrics.log_loss(y, model.predict_proba(X), normalize=False)
             
-            # dofs: +2 for intercept (+1) (not too important, cancels out later anyway)
-            dof = model.n_features_in_ + 1
-            
+            # Number of free parameters: for each of the n_classes - 1 free
+            # classes an intercept and one coefficient per linearly
+            # independent column of X (the one-hot columns of a categorical
+            # variable and the intercept are linearly dependent)
+            dof = (len(np.unique(y)) - 1) * _design_rank(X)
+
             return deviance, dof
 
         def calc_deviance_linear(X, y, var_type):
-            """Calculates the deviance (i.e., 2 * log-likelihood) for a linear regression
-            (with standard regression assumptions
+            """Calculates the deviance (i.e., -2 * log-likelihood) for a linear regression
+            (with standard regression assumptions)
+
+            Parameters
+            ----------
+            X : array of shape (T, dim)
+                Predictors.
+            y : array of shape (T,) or (T, 1)
+                Continuous target.
+            var_type : array-like of shape (dim,)
+                1 for categorical and 0 for continuous components of X.
+
             """
 
             n, p = X.shape  # p is not important for later
             # 1-hot-encode all categorical columns
-            X = do_componentwise_one_hot_encoding(X, var_type = var_type)
+            X = _one_hot_encode(X, var_type = var_type)
             y = np.ravel(y)
             if y.std() == 0.: 
                 warnings.warn("Constant array detected, CI test ill-defined!")
@@ -186,8 +233,10 @@ class RegressionCI(CondIndTest):
             # deviance (only the term with the rss-term is important, the rest cancels out later anyway)
             # deviance is calculated as -2*log-likelihood
             deviance = n * np.log(2 * np.pi) + n * np.log(rss / n) + n
-            # dofs: +2 for intercept (+1)  (not too important, cancels out later anyway)
-            dof = model.n_features_in_  + 1
+            # Number of free parameters: the intercept and one coefficient
+            # per linearly independent column of X (the one-hot columns of a
+            # categorical variable and the intercept are linearly dependent)
+            dof = _design_rank(X)
             return deviance, dof
 
         def entropy(series):
@@ -213,7 +262,7 @@ class RegressionCI(CondIndTest):
             z_type = data_type[z_indices]
             z_type = z_type.max(axis=1)
 
-        # check, whether within X and within Y all datapoints have the same datatype
+        # check whether within X and within Y all datapoints have the same datatype
         if ((x_type.max() != x_type.min()) or (y_type.max() != y_type.min())):
             raise ValueError("All samples regarding X or respectively Y must have the same datatype")
         
@@ -225,7 +274,9 @@ class RegressionCI(CondIndTest):
         
         # Case 1: X continuous, Y continuous
         if (x_type == 0) and (y_type == 0):
-            # Use the more normal variable as dependent variable TODO: makes sense?
+            # Use the more normal variable as dependent variable. With the
+            # F-test the p-value does not depend on this choice (it equals
+            # that of ParCorr).
             if normaltest(x)[0] >= normaltest(y)[0]:
                 dep_var = y
                 rest = np.hstack((x, z))
@@ -235,9 +286,9 @@ class RegressionCI(CondIndTest):
                 rest = np.hstack((y, z))  
                 rest_type = np.hstack((y_type, z_type))
               
-            # Fit Y | Z
+            # Fit dep_var | Z
             dev1, dof1 = calc_deviance_linear(z, dep_var, var_type = z_type)
-            # Fit Y | ZX
+            # Fit dep_var | Z and the other variable
             dev2, dof2 = calc_deviance_linear(rest, dep_var, var_type=rest_type)
             # print(dev1, dev2, np.abs(dev1 - dev2))
 
@@ -259,7 +310,9 @@ class RegressionCI(CondIndTest):
         
         # Case 4: X discrete, Y discrete
         elif (x_type == 1) and (y_type == 1):
-            # Use the variable with smaller entropy as dependent variable TODO: makes sense?
+            # Use the variable with smaller entropy as dependent variable.
+            # Either choice gives a valid likelihood ratio test; this is a
+            # heuristic.
             if entropy(x) >= entropy(y):
                 dep_var = y
                 rest = np.hstack((x, z))
@@ -269,135 +322,138 @@ class RegressionCI(CondIndTest):
                 rest = np.hstack((y, z))  
                 rest_type = np.hstack((y_type, z_type))
             # xz = np.hstack((x, z))
-            # Fit Y | Z
+            # Fit dep_var | Z
             dev1, dof1 = calc_deviance_logistic(z, dep_var, var_type = z_type)
-            # Fit Y | XZ
+            # Fit dep_var | Z and the other variable
             dev2, dof2 = calc_deviance_logistic(rest, dep_var, var_type=rest_type)
+        linear = not ((x_type == 1) and (y_type == 1))
 
         # calculate the difference between the deviance for the smaller and for the larger model
         # (i.e., the actual deviance)
         stat = dev1 - dev2
-        dof = dof2 - dof1
+        # Degrees of freedom of the likelihood ratio test: number of added
+        # free parameters (at least one, e.g. for a constant variable, for
+        # which stat = 0 and the p-value is 1)
+        dof = max(dof2 - dof1, 1)
 
-        self._temp_dof = dof
+        if linear:
+            # F-test of the nested linear regressions: with T samples and
+            # dof2 parameters of the larger model, the residual sums of
+            # squares satisfy RSS1 / RSS2 = exp(stat / T) and
+            # F = (RSS1 - RSS2) / dof / (RSS2 / (T - dof2)).
+            T = array.shape[1]
+            self._temp_test = ('F', dof, T - dof2, T)
+        else:
+            self._temp_test = ('chi2', dof)
         return stat
 
     def get_analytic_significance(self, value, T, dim, xyz):
         """Return the p_value of test statistic.
 
-        According to a chi-square distribution with 'dof' degrees of freedom.
+        For a continuous dependent variable from the F-test of the nested
+        linear regressions (exact for Gaussian errors); with no residual degree
+        of freedom left (e.g. many categories in Z) the p-value is nan. For a
+        categorical dependent variable from the chi-square distribution of
+        the likelihood ratio statistic with 'dof' degrees of freedom.
+
+        Parameters
+        ----------
+        value : float
+            Test statistic value.
+        T : int
+            Sample length (not used; the degrees of freedom are those computed
+            with the test statistic).
+        dim : int
+            Dimensionality, i.e., number of features (not used).
+        xyz : array of ints
+            XYZ identifier array of shape (dim,) (not used).
 
         """
                       
-        # Calculate the p_value
-        p_value = chi2.sf(value, self._temp_dof)
-        del self._temp_dof
+        test = self._temp_test
+        del self._temp_test
+        if test[0] == 'chi2':
+            return chi2.sf(value, test[1])
+        _, dof, df_resid, T_here = test
+        if df_resid < 1:
+            return np.nan
+        with np.errstate(over='ignore'):
+            f_value = np.expm1(max(value, 0.) / T_here) * df_resid / dof
+        return f_dist.sf(f_value, dof, df_resid)
 
-        return p_value
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns an information criterion of the regression model of j.
 
+        Uses the same models as the test: for a continuous j a Gaussian linear
+        regression, for a discrete j a multinomial logistic regression, on
+        the parents with discrete parents one-hot encoded. Returns -2
+        log-likelihood plus the penalty of the criterion. The parameters are
+        the effective number of regression coefficients plus the intercept
+        (times the number of categories minus one for a discrete j). Used to
+        optimise pc_alpha.
 
-if __name__ == '__main__':
-    
+        Parameters
+        ----------
+        j : int
+            Index of target variable in data array.
 
-    import pandas as pd
-    import numpy as np
-    import matplotlib.pyplot as plt
-    from tigramite.pcmci import PCMCI
-    # from tigramite.independence_tests.regressionCI import RegressionCI
-    import tigramite.plotting as tp
-    import tigramite.data_processing as pp
+        parents : list
+            List of form [(0, -1), (3, -2), ...] containing parents.
 
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    import tigramite.data_processing as pp
-    import numpy as np
+        tau_max : int, optional (default: 0)
+            Maximum time lag. This may be used to make sure that estimates for
+            different lags in X, Z, all have the same sample size.
 
-    seed=43
-    random_state = np.random.default_rng(seed=seed)
-    ci = RegressionCI()
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
 
-    T = 100
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
 
-    reals = 100
-    rate = np.zeros(reals)
-
-    x_example = "discrete"
-    y_example = "discrete"
-    dimz = 1
-    # z_example = ["discrete", "continuous"]
-    z_example = ["continuous"] #, "discrete"]
-    # z_example = None
-    rate = np.zeros(reals)
-    for i in range(reals):
-        if (dimz > 0):
-            z = np.zeros((T, dimz))
-            for k in range(0, len(z_example)):
-                if z_example[k] == "discrete":
-                    z[:, k] = random_state.binomial(n=1, p=0.5, size=T)
-                else:
-                    z[:, k] = random_state.uniform(low = 0, high = 1, size=T)
+        Returns
+        -------
+        score : float
+            Model score (lower is better).
+        """
+        array, xyz, type_array = self._get_model_selection_array(
+            j, parents, tau_max, cut_off)
+        T = array.shape[1]
+        iy = np.where(xyz == 1)[0][0]
+        y = array[iy]
+        y_type = int(np.max(type_array[iy]))
+        z_indices = np.where(xyz == 2)[0]
+        if len(z_indices) > 0:
+            z = _one_hot_encode(array[z_indices].T,
+                                var_type=type_array[z_indices].max(axis=1))
+            # Effective number of coefficients (one-hot columns of a variable
+            # are collinear with the intercept)
+            n_coeffs = np.linalg.matrix_rank(np.hstack((np.ones((T, 1)), z))) - 1
         else:
-            z = None
-        x = np.empty(T).reshape(T, 1)
-        y = np.empty(T).reshape(T, 1)
-        for t in range(T):
-            if dimz > 0:
-                if z_example[0] == "discrete":
-                    val = z[t, 0].squeeze()
-                    prob = 0.2 + val * 0.6
-                else:
-                    prob = z[t, 0].squeeze()
+            z = np.empty((T, 0))
+            n_coeffs = 0
+
+        if y_type == 0:
+            if z.shape[1] > 0:
+                preds = LinearRegression().fit(z, y).predict(z)
             else:
-                prob = 0.2
-            if x_example == "discrete":
-                x[t] = random_state.choice([0, 1], p=[prob, 1. - prob])
+                preds = np.full(T, y.mean())
+            rss = max(np.sum((y - preds)**2), np.finfo(float).tiny)
+            minus_two_loglik = T * np.log(rss / T)
+            n_params = n_coeffs + 1
+        else:
+            y = y.astype(int)
+            classes, counts = np.unique(y, return_counts=True)
+            n_classes = len(classes)
+            if n_classes < 2:
+                return 0.
+            if z.shape[1] > 0:
+                model = LogisticRegression(solver='newton-cholesky')
+                model.fit(z, y)
+                minus_two_loglik = 2. * metrics.log_loss(
+                    y, model.predict_proba(z), labels=model.classes_,
+                    normalize=False)
             else:
-                x[t] = 0.1*random_state.random() # np.random.uniform(prob, 1)  #np.random.normal(prob, 1)
-            if y_example == "discrete":
-                y[t] = random_state.choice([0, 1], p=[prob, (1. - prob)]) # + x[t]
-            else:
-                y[t] = random_state.normal(prob, 1) + 0.5*x[t]
-
-        # # Continuous data
-        # z = np.random.randn(T, dimz)
-        # x = (0.5*z[:,0] + np.random.randn(T)).reshape(T, 1)
-        # y = (0.5*z[:,0] + np.random.randn(T)).reshape(T, 1) #+ 2*x
-
-        if x_example == "discrete":
-            x_type = np.ones(T)
-        else:
-            x_type = np.zeros(T)
-        if y_example == "discrete":
-            y_type = np.ones(T)
-        else:
-            y_type = np.zeros(T)
-        if dimz > 0:
-            z_type = np.zeros((T, dimz))
-            for j in range(0, len(z_example)):
-                if z_example[j] == "discrete":
-                    z_type[:, j] = np.ones(T)
-                else:
-                    z_type[:, j] = np.zeros(T)
-        else:
-            z_type = None
-
-        val, pval = ci.run_test_raw(x, y, z=z, x_type=x_type, y_type=y_type, z_type=z_type)
-        rate[i] = pval
-
-        # data = np.hstack((x, y, z))
-        # data_type = np.zeros(data.shape)
-        # data_type[:, 0] = x_example == "discrete"
-        # data_type[:, 1] = y_example == "discrete"
-        # data_type[:, 2] = z_example == "discrete"
-        # data_type = data_type.astype('int')
-        # # print(data_type)
-        # dataframe = pp.DataFrame(data=data, data_type=data_type)
-        # ci.set_dataframe(dataframe)
-        
-        # val, pval = ci.run_test(X=[(0, 0)], Y=[(1, 0)], Z=[(2, 0)])
-        # rate[i] = pval
-
-    print((rate <= 0.05).mean())
-
-
-# dummy
+                minus_two_loglik = -2. * np.sum(counts * np.log(counts / T))
+            n_params = (n_classes - 1) * (n_coeffs + 1)
+        return _information_criterion(minus_two_loglik, n_params, T, criterion)

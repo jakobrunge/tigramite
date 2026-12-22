@@ -1,76 +1,91 @@
 # Configuration file for the Sphinx documentation builder.
-#
-# This file only contains a selection of the most common options. For a full
-# list see the documentation:
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 
-# -- Path setup --------------------------------------------------------------
+import os
+import sys
+from datetime import datetime
 
-# If extensions (or modules to document with autodoc) are in another directory,
-# add these directories to sys.path here. If the directory is relative to the
-# documentation root, use os.path.abspath to make it absolute, like shown here.
-#
-# import os
-# import sys
-# # sys.path.insert(0, os.path.abspath('.'))
-# sys.path.insert(0, os.path.abspath('/home/jakobrunge/anaconda3/envs/py39/bin/python'))
+# Make the tigramite package importable for autodoc. This file lives in docs/,
+# so the repository root (containing the ``tigramite`` package) is one level up.
+sys.path.insert(0, os.path.abspath(".."))
 
+# -- Project information ------------------------------------------------------
 
-# -- Project information -----------------------------------------------------
+project = "Tigramite"
+author = "Jakob Runge"
+copyright = "%d, Jakob Runge" % datetime.now().year
 
-project = 'Tigramite'
-copyright = '2023, Jakob Runge'
-author = 'Jakob Runge'
+# The version is read from setup.py, so the docs show it without installing the
+# package (the docs builds only install docs/requirements.txt).
+import re
 
-# The full version, including alpha/beta/rc tags
-release = '5.2'
+with open(os.path.join(os.path.dirname(__file__), "..", "setup.py"),
+          encoding="utf-8") as _f:
+    _match = re.search(r'version\s*=\s*["\']([^"\']+)["\']', _f.read())
+release = _match.group(1) if _match else ""
+version = release
 
+# -- General configuration ----------------------------------------------------
 
-# -- General configuration ---------------------------------------------------
+extensions = [
+    "sphinx.ext.autodoc",
+    "sphinx.ext.autosummary",
+    "sphinx.ext.napoleon",
+    "sphinx.ext.mathjax",
+    "sphinx.ext.viewcode",
+    "sphinx.ext.intersphinx",
+    "sphinx.ext.githubpages",
+    "sphinx_copybutton",
+    "myst_nb",
+]
 
-# Add any Sphinx extension module names here, as strings. They can be
-# extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
-# ones.
-extensions = ['sphinx.ext.autodoc',
-    'sphinx.ext.coverage',
-    'sphinx.ext.viewcode',
-    'sphinx.ext.imgmath',
-    'sphinx.ext.githubpages',
-    'sphinx.ext.autosummary',
-    'sphinx.ext.napoleon']
+templates_path = ["_templates"]
+exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
-# Napoleon settings
+# -- Autodoc / autosummary ----------------------------------------------------
+
+# Generate stub pages for any autosummary directive that uses ``:toctree:``.
+autosummary_generate = True
+autodoc_member_order = "bysource"
+
+# Heavy / optional dependencies are mocked so the documentation builds (e.g. on
+# Read the Docs) without having to install the full GPU/Torch stack.
+autodoc_mock_imports = [
+    "torch",
+    "gpytorch",
+    "linear_operator",
+]
+
+# -- Napoleon (NumPy-style docstrings) ----------------------------------------
+
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True
-# napoleon_include_init_with_doc = False
-# napoleon_include_private_with_doc = False
-# napoleon_include_special_with_doc = False
-# napoleon_use_admonition_for_examples = False
-# napoleon_use_admonition_for_notes = False
-# napoleon_use_admonition_for_references = False
-# napoleon_use_ivar = False
-# napoleon_use_param = True
-# napoleon_use_rtype = True
-# napoleon_use_keyword = True
+# Render "Attributes" sections as a per-class field list instead of separate
+# attribute entries. Several classes document the same attribute names (N, T,
+# ...), and as separate entries every word "N" or "T" in a type such as
+# "array of shape (N, N, tau_max+1)" became an ambiguous cross-reference.
+napoleon_use_ivar = True
 
+# -- MyST / notebooks ---------------------------------------------------------
 
-# Add any paths that contain templates here, relative to this directory.
-templates_path = ['_templates']
+# Render stored notebook outputs; never execute notebooks during the build
+# (they require data and are slow).
+nb_execution_mode = "off"
+myst_enable_extensions = ["dollarmath", "amsmath"]
+suppress_warnings = ["mystnb.unknown_mime_type"]
 
-# List of patterns, relative to source directory, that match files and
-# directories to ignore when looking for source files.
-# This pattern also affects html_static_path and html_extra_path.
-exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
+# -- Intersphinx --------------------------------------------------------------
 
+intersphinx_mapping = {
+    "python": ("https://docs.python.org/3", None),
+    "numpy": ("https://numpy.org/doc/stable", None),
+    "scipy": ("https://docs.scipy.org/doc/scipy", None),
+    "sklearn": ("https://scikit-learn.org/stable", None),
+    "matplotlib": ("https://matplotlib.org/stable", None),
+}
 
-# -- Options for HTML output -------------------------------------------------
+# -- HTML output --------------------------------------------------------------
 
-# The theme to use for HTML and HTML Help pages.  See the documentation for
-# a list of builtin themes.
-#
-html_theme = 'alabaster'
-
-# Add any paths that contain custom static files (such as style sheets) here,
-# relative to this directory. They are copied after the builtin static files,
-# so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ['_static']
+html_theme = "furo"
+html_static_path = ["_static"]
+html_title = ("Tigramite %s documentation" % release).replace("  ", " ")

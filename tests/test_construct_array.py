@@ -132,3 +132,132 @@ def test_construct_array(cstrct_array_params):
     # Test the results
     np.testing.assert_almost_equal(array, expect_array)
     np.testing.assert_almost_equal(xyz, expect_xyz)
+
+
+# Regression tests for construct_array #########################################
+def _time_series(T=20, N=2):
+    """Values encode the time step: variable v at time t is 1000 * v + t."""
+    return np.add.outer(np.arange(T), 1000. * np.arange(N))
+
+
+@pytest.mark.parametrize("cut_off, tau_max, lag", [
+    ('tau_max', 1, -2), ('2xtau_max', 1, -3)])
+def test_lag_beyond_cut_off_raises(cut_off, tau_max, lag):
+    """A lag beyond the samples cut off at the beginning indexed before the
+    start of the time series, which numpy wrapped around to its end."""
+    dataframe = pp.DataFrame(_time_series())
+    with pytest.raises(ValueError, match="exceeds"):
+        dataframe.construct_array(X=[(0, lag)], Y=[(1, 0)], Z=[],
+                                  tau_max=tau_max, cut_off=cut_off)
+    # within the cut-off the samples are those at the stated lags
+    array, _, _ = dataframe.construct_array(X=[(0, lag)], Y=[(1, 0)], Z=[],
+                                            tau_max=tau_max, cut_off='max_lag')
+    np.testing.assert_array_equal(array[0], array[1] - 1000 + lag)
+
+
+@pytest.mark.parametrize("reference_points, expected_times", [
+    # consecutive reference points: time steps 10, 11, 12 removed
+    (None, [t for t in range(2, 20) if t not in (10, 11, 12)]),
+    # every second time step: 10 and 12 removed, but not 14
+    (list(range(0, 20, 2)), [2, 4, 6, 8, 14, 16, 18]),
+])
+def test_remove_missing_upto_maxlag_in_time_steps(reference_points,
+                                                   expected_times):
+    """Samples up to max_lag time steps after a missing value are removed;
+    before, max_lag sample positions were removed, which are more time steps
+    if the reference points are not consecutive."""
+    data = _time_series()
+    data[10, 1] = -999.
+    dataframe = pp.DataFrame(data, missing_flag=-999.,
+                             remove_missing_upto_maxlag=True,
+                             reference_points=reference_points)
+    array, _, _ = dataframe.construct_array(X=[(0, 0)], Y=[(1, 0)], Z=[],
+                                            tau_max=1)
+    np.testing.assert_array_equal(array[0], expected_times)
+
+
+def test_remove_missing_upto_maxlag_at_the_end():
+    """A missing value within max_lag time steps of the end raised
+    IndexError."""
+    data = _time_series()
+    data[-1, 1] = -999.
+    dataframe = pp.DataFrame(data, missing_flag=-999.,
+                             remove_missing_upto_maxlag=True)
+    array, _, _ = dataframe.construct_array(X=[(0, -1)], Y=[(1, 0)], Z=[],
+                                            tau_max=2)
+    np.testing.assert_array_equal(array[1] - 1000, np.arange(4, 19))
+
+
+def test_explicit_data_type():
+    """Passing data_type raised TypeError (unexpected keyword argument of
+    the internal check)."""
+    data_type = np.zeros((20, 2), dtype=int)
+    data_type[:, 1] = 1
+    dataframe = pp.DataFrame(_time_series())
+    _, _, type_array = dataframe.construct_array(
+        X=[(0, -1)], Y=[(1, 0)], Z=[], tau_max=1, data_type=data_type)
+    np.testing.assert_array_equal(type_array[0], 0)
+    np.testing.assert_array_equal(type_array[1], 1)
+
+
+def test_use_indices_of_all_datasets():
+    """The used reference points were stored only for the last dataset."""
+    data = {0: _time_series(), 1: _time_series(), 2: _time_series(T=2)}
+    dataframe = pp.DataFrame(data, analysis_mode='multiple')
+    dataframe.construct_array(X=[(0, -1)], Y=[(1, 0)], Z=[], tau_max=2)
+    used = dataframe.use_indices_dataset_dict
+    assert sorted(used) == [0, 1, 2]
+    np.testing.assert_array_equal(used[0], np.arange(4, 20))
+    np.testing.assert_array_equal(used[1], np.arange(4, 20))
+    assert len(used[2]) == 0
+
+
+def test_bootstrap_draws_every_sample():
+    """The last possible block start was never drawn, so the last sample
+    never entered a bootstrap sample."""
+    dataframe = pp.DataFrame(_time_series())
+    drawn = set()
+    for seed in range(200):
+        dataframe.bootstrap = {'boot_blocklength': 1,
+                               'random_state': np.random.default_rng(seed)}
+        array, _, _ = dataframe.construct_array(X=[(0, 0)], Y=[(1, 0)], Z=[],
+                                                tau_max=0)
+        drawn |= set(array[0].astype(int))
+    assert drawn == set(range(20))
+
+
+def test_2xtau_max_future_with_lag_beyond_2xtau_max_raises():
+    """cut_off='2xtau_max_future' cannot keep as many samples as
+    '2xtau_max' if a lag exceeds 2 * tau_max (was a bare AssertionError)."""
+    dataframe = pp.DataFrame(_time_series())
+    with pytest.raises(ValueError, match="2xtau_max_future"):
+        dataframe.construct_array(X=[(0, -3)], Y=[(1, 0)], Z=[], tau_max=1,
+                                  cut_off='2xtau_max_future')
+    # with lags within 2 * tau_max as many samples as for '2xtau_max'
+    array, _, _ = dataframe.construct_array(X=[(0, -1)], Y=[(1, 0)], Z=[],
+                                            tau_max=1,
+                                            cut_off='2xtau_max_future')
+    array_2x, _, _ = dataframe.construct_array(X=[(0, -1)], Y=[(1, 0)], Z=[],
+                                               tau_max=1, cut_off='2xtau_max')
+    assert array.shape == array_2x.shape
+    np.testing.assert_array_equal(array[1], np.arange(1, 19) + 1000)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_remove_missing_upto_maxlag_with_bootstrap(seed):
+    """A bootstrap draw contains only samples that are valid without
+    bootstrap: the time steps after a missing value are excluded on the time
+    series, not only after missing values that happen to be drawn."""
+    rng = np.random.default_rng(seed)
+    data = _time_series(T=200, N=3)
+    data[rng.random(data.shape) < 0.03] = -999.
+    dataframe = pp.DataFrame(data, missing_flag=-999.,
+                             remove_missing_upto_maxlag=True)
+    nodes = dict(X=[(0, -1)], Y=[(1, 0)], Z=[(2, -2)], tau_max=2)
+    array, _, _ = dataframe.construct_array(**nodes)
+    valid_times = set((array[1] - 1000).astype(int))
+    for draw in range(10):
+        dataframe.bootstrap = {'boot_blocklength': 3,
+                               'random_state': np.random.default_rng(draw)}
+        array, _, _ = dataframe.construct_array(**nodes)
+        assert set((array[1] - 1000).astype(int)) <= valid_times

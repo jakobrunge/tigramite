@@ -1,9 +1,8 @@
 """
-Tests for pcmci.py, including tests for run_pc_stable, run_mci, and run_pcmci.
+Tests for pcmci.py, including tests for run_pc1_phase, run_mci, and run_pcmci.
 """
 from __future__ import print_function
 from collections import defaultdict
-from distutils.version import LooseVersion
 import numpy as np
 import pytest
 from scipy.special import comb
@@ -179,9 +178,7 @@ def test_condition_iterator(a_pcmci, a_iter_cond_param):
                 total_n_conds += len(par_conds)
                 par_conds = np.array(par_conds)
                 # Check that all condition, parent pairs are unique
-                # TODO fix this for 3.4 support
-                if LooseVersion(np.version.version) >= LooseVersion("1.13"):
-                    assert np.unique(par_conds, axis=0).shape == par_conds.shape
+                assert np.unique(par_conds, axis=0).shape == par_conds.shape
         # Check that the right number of conditions are found
         assert total_n_conds == expected_total_n_conds, \
             "Expected number of combinations found"

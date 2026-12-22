@@ -1,14 +1,21 @@
+"""Tigramite causal discovery for time series."""
+
+# Authors: Oana-Iuliana Popescu, Jakob Runge
+#
+# License: GNU General Public License v3.0
+
 from __future__ import print_function
-from scipy import special, spatial
-from sklearn.neighbors import BallTree, NearestNeighbors
-from sklearn import metrics
+from scipy import special, spatial, stats
 from sklearn.preprocessing import OneHotEncoder, MinMaxScaler
 from sklearn.utils.extmath import cartesian
 import numpy as np
 import math
 import warnings
+from joblib import Parallel, delayed
 
-from tigramite.independence_tests.independence_tests_base import CondIndTest
+from tigramite.independence_tests.cmiknn import _restricted_permutation
+from tigramite.independence_tests.independence_tests_base import (
+    CondIndTest, _gamma_mom_pvalue)
 
 class CMIknnMixed(CondIndTest):
     r"""Conditional mutual information test based on nearest-neighbor estimator.
@@ -18,29 +25,29 @@ class CMIknnMixed(CondIndTest):
     parametric form of the dependencies by directly estimating the underlying
     joint density. The tests here are based on the entropy estimation using 
     k-nearest neighbors. We implement three different approaches:
-    
-    (1) Mesner & Shalizi [1]
-    (2) Conditional variant [2]
-    (3) Our variant [3]
-    
-    These approaches differ in how the distance metrics are defined when searching 
-    for neighbors: 
-    
+
+    (1) Mesner & Shalizi [Mesner2019]_
+    (2) Conditional variant [Zan2022]_
+    (3) Our variant [Popescu2024]_
+
+    These approaches differ in how the distance metrics are defined when searching
+    for neighbors:
+
     (1) The distance on the discrete dimensions for unequal values is 1, otherwise 0.
-    (2) This approach splits the space into clusters for which discrete values are 
-        all equal, then computes distances between those points (which now have 
-        only continuous values). 
-    (2) This approach uses the approach from [1], but defines the distance for
-        points with unequal discrete values as infinite, and ignores all 
-        neighbors that have infinite distances. 
+    (2) This approach splits the space into clusters for which discrete values are
+        all equal, then computes distances between those points (which now have
+        only continuous values).
+    (3) This approach uses the approach from [Mesner2019]_, but defines the distance for
+        points with unequal discrete values as infinite, and ignores all
+        neighbors that have infinite distances.
 
     The tests can be combined with a shuffle test to generate the distribution
-    under the null hypothesis of independence, described in [4]. The
+    under the null hypothesis of independence, described in [Runge2018knn]_. The
     knn-estimator is suitable for heterogeneous variables
     (mixed-type, multivariate with discrete and continuous dimensions). For
     mixture-type variables, use only (1) or (3). 
     
-    For continuous variables, use the CMI class. For discrete variables, use
+    For continuous variables, use the CMIknn class. For discrete variables, use
     the CMIsymb or Gsquared class.
 
     Notes
@@ -63,22 +70,24 @@ class CMIknnMixed(CondIndTest):
 
     References
     ----------
-    .. [1] Mesner, O.C., & Shalizi, C.R. (2019): Conditional Mutual Information
+    .. [Mesner2019] Mesner, O.C., & Shalizi, C.R. (2019): Conditional Mutual Information
            Estimation for Mixed Discrete and Continuous Variables with 
            Nearest Neighbors. arXiv: Statistics Theory.
            https://arxiv.org/abs/1912.03387
            
-    .. [2] Zan, L., Meynaoui, A., Assaad, C.K., Devijver, E., & Gaussier, 
+    .. [Zan2022] Zan, L., Meynaoui, A., Assaad, C.K., Devijver, E., & Gaussier, 
            É. (2022): A Conditional Mutual Information Estimator for 
            Mixed Data and an Associated Conditional Independence Test. 
            Entropy, 24.
            https://www.mdpi.com/1099-4300/24/9/1234/html
 
-    .. [3] Oana-Iuliana Popescu, Andreas Gerhardus, Martin Rabel, Jakob Runge
-           (2024), accepted at CLEAR        
+    .. [Popescu2024] Oana-Iuliana Popescu, Andreas Gerhardus, Martin Rabel, Jakob Runge
+           (2024): Non-parametric Conditional Independence Testing for
+           Mixed Continuous-Categorical Variables: A Novel Method and
+           Numerical Evaluation. arXiv preprint.
            https://arxiv.org/abs/2310.11132
 
-    .. [4] J. Runge (2018): Conditional Independence Testing Based on a
+    .. [Runge2018knn] J. Runge (2018): Conditional Independence Testing Based on a
            Nearest-Neighbor Estimator of Conditional Mutual Information.
            In Proceedings of the 21st International Conference on Artificial
            Intelligence and Statistics.
@@ -95,47 +104,69 @@ class CMIknnMixed(CondIndTest):
     knn_type : string, optional (default: 'global') 
         Sets the type of heuristic for the MSinf estimator (see paper). Can
         be 'local', 'global', or 'cluster_size'. Use 'global' for the most
-        computational efficient variant of the estimator.
+        computationally efficient variant of the estimator.
         
-    estimator : string, optional (default: 'MS')
+    estimator : string, optional (default: 'MSinf')
         The type of estimator to be used. Three options are available:
-        approach (1) (Mesner and Shalizi (2021) [1]): 'MS', 
-        approach (2) (Zao et.al. (2022) [2]): 'cond',
-        approach (3) (Mesner and Shalizi (2021) [1]) with 
-        infinite distance for points from different categories): 'FPinf'
-        
+        approach (1) ([Mesner2019]_): 'MS',
+        approach (2) ([Zan2022]_): 'ZMADG',
+        approach (3) ([Popescu2024]_, i.e., [Mesner2019]_ with
+        infinite distance for points from different categories): 'MSinf'
+
     shuffle_neighbors : int, optional (default: 5)
         Number of nearest-neighbors within Z for the shuffle surrogates which
         determines the size of hyper-cubes around each (high-dimensional) sample
         point.
 
-    transform : {'ranks', 'standardize',  'scale', False}, optional
-        (default: 'standardize')
-        Whether to transform the array beforehand by transforming to ranks,
-        standardizing or scaling to (a,b)
-    
-    scale : tuple, optional (default: (0,1))
-        the scale (a,b) to use if the transform is set 'scale'
-        
-    perc : float, optional (default: None)
-        the value to be used as percentage of the cluster size for the realization
-        of a discrete value when using the 'MSinf' method. If set to None, 
-        it is the same as the knn value.
+    transform : {'ranks', 'standardize', 'scale', 'none'}, optional
+        (default: 'ranks')
+        Whether to transform the continuous variables beforehand by
+        transforming to ranks, standardizing or scaling to (a,b). With the
+        'MS' estimator use 'standardize', 'scale' or 'none': distances
+        between ranks are at least 1, so that the discrete variables would
+        not restrict the neighbourhoods.
+
+    scale_range : tuple, optional (default: (0, 1))
+        The range (a,b) to use if the transform is set to 'scale'.
+
+    max_with_0 : bool, optional (default: False)
+        Whether to set negative estimates to zero.
 
     workers : int (optional, default = -1)
-        Number of workers to use for parallel processing. If -1 is given
-        all processors are used. Default: -1.
-        
-    rho: list of float, optional (default: [np.inf])
-        Hyperparameters used for weighting the discrete variable distances. 
-        If not initialized, the distance will be set to np.inf, such that discrete
-        variables with different values will never be considered neighbors. 
-        Otherwise the rho
-        ...
+        Number of workers to use for scipy cKDTree query parallelization. If -1
+        is given all processors are used. Default: -1.
 
+    n_jobs : int (optional, default = 1)
+        Number of parallel workers (joblib) for the shuffle surrogate loop.
+        The default 1 runs the surrogate loop serially, which is the
+        cooperative choice when the test runs inside an already-parallel
+        outer loop (e.g. run_bootstrap_of). If -1 is given all processors
+        are used; when ``n_jobs != 1``, scipy tree queries use a single worker
+        per surrogate to avoid oversubscription. Results are independent of
+        n_jobs for a fixed seed.
+        
     significance : str, optional (default: 'shuffle_test')
-        Type of significance test to use. For CMIknn only 'fixed_thres' and
+        Type of significance test to use. For CMIknnMixed only 'fixed_thres' and
         'shuffle_test' are available.
+
+    model_selection_folds : int (optional, default = 3)
+        Number of folds in cross-validation used in model selection.
+
+    sig_blocklength : int or None, optional (default: None)
+        Only used if Z is empty. None (default): X is shuffled by a plain
+        random permutation. For strongly autocorrelated X and Y this null is
+        too narrow (temporal neighbours bias the kNN estimate upwards, which
+        the permutation removes) and the test rejects true independences
+        too often, already for moderately autocorrelated processes. An integer shuffles blocks of this
+        length instead.
+
+    null_fit : {None, 'normal', 'gamma'}, optional (default: None)
+        If None, the empirical surrogate distribution is used to compute the
+        p-value. If 'normal' or 'gamma', a parametric distribution is fitted
+        to the surrogates: a Gaussian, or a three-parameter Gamma fitted by
+        the method of moments (as in CMIknn). This can reduce the number of
+        required surrogates, but may miscalibrate p-values if the family
+        fits poorly.
 
     **kwargs :
         Arguments passed on to parent class CondIndTest.
@@ -157,10 +188,19 @@ class CMIknnMixed(CondIndTest):
                  scale_range=(0, 1),
                  max_with_0=False,
                  workers=-1,
+                 n_jobs=1,
+                 model_selection_folds=3,
+                 null_fit=None,
                  **kwargs):
         # Set the member variables
         self.knn = knn
+        self.model_selection_folds = model_selection_folds
+        if null_fit not in (None, 'normal', 'gamma'):
+            raise ValueError("null_fit must be None, 'normal' or 'gamma'.")
+        self.null_fit = null_fit
         self.knn_type = knn_type
+        if knn_type not in ['global', 'cluster_size', 'local']:
+            raise ValueError("knn_type must be in ['global', 'cluster_size', 'local']")
         self.estimator = estimator
         self.shuffle_neighbors = shuffle_neighbors
         self.transform = transform
@@ -171,6 +211,7 @@ class CMIknnMixed(CondIndTest):
         self.residual_based = False
         self.recycle_residuals = False
         self.workers = workers
+        self.n_jobs = n_jobs
         self.eps = 1e-5
             
         # Call the parent constructor
@@ -182,6 +223,14 @@ class CMIknnMixed(CondIndTest):
             else:
                 print("knn = %s" % self.knn)
             print("shuffle_neighbors = %d\n" % self.shuffle_neighbors)
+
+    def _effective_surrogate_n_jobs(self, T):
+        """Return effective job count for shuffle surrogates (serial for tiny work)."""
+        if self.n_jobs == 1:
+            return 1
+        if self.sig_samples < 10 or T < 50:
+            return 1
+        return self.n_jobs
             
     def _standardize_array(self, array, dim):
         """Standardizes a given array with dimensions dim.
@@ -205,13 +254,12 @@ class CMIknnMixed(CondIndTest):
         for i in range(dim):
             if std[i] != 0.:
                 array[i] /= std[i]
-        # array /= array.std(axis=1).reshape(dim, 1)
-        # FIXME: If the time series is constant, return nan rather than
-        # raising Exception
+        # Constant variables are removed before the test: run_test and
+        # run_test_raw return the p-value 1 if all of X or Y are constant.
+        # A row with zero standard deviation here (a direct call of this
+        # function) is not divided by it.
         if np.any(std == 0.):
             warnings.warn("Possibly constant array!")
-            # raise ValueError("nans after standardizing, "
-            #                  "possibly constant array!")
         return array
     
     def _scale_array(self, array, minmax=(0, 1)):
@@ -244,11 +292,11 @@ class CMIknnMixed(CondIndTest):
         Returns
         -------
         array : array-like
-            The scaled array.
+            The array of ranks.
         """
         return array.argsort(axis=1).argsort(axis=1).astype(np.float64)
             
-    def _transform_mixed_data(self, array, data_type=None, add_noise=True):
+    def _transform_mixed_data(self, array, data_type=None, add_noise=True, rng=None):
         """Applies data transformations to the continuous dimensions of the given data.
 
         Parameters
@@ -256,13 +304,18 @@ class CMIknnMixed(CondIndTest):
         array : array-like
             data array with X, Y, Z in rows and observations in columns
 
-        add_noise : bool (default False)
-            Defines whether to add small normal noise to the continuous data.
+        add_noise : bool, optional (default: True)
+            Defines whether to add small uniform noise to the continuous data
+            to break ties.
             
         data_type : array-like
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
+
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
 
         Returns
         -------
@@ -273,10 +326,17 @@ class CMIknnMixed(CondIndTest):
         continuous_idxs = np.where(np.all(data_type == 0, axis=1))[0]  
         cont_dim = len(continuous_idxs)
 
+        if rng is None:
+            rng = self.random_state
+
+        # Work on a float64 copy so the caller's array is never modified
+        # (noise addition and the transforms below are in place).
+        array = np.array(array, dtype=np.float64)
+
         if add_noise:
             # Add noise to destroy ties
             array[continuous_idxs, :] += (1E-16 * array[continuous_idxs, :].std(axis=1).reshape(cont_dim, 1)
-                  * self.random_state.random((array[continuous_idxs, :].shape[0], array[continuous_idxs, :].shape[1])))
+                  * rng.random((array[continuous_idxs, :].shape[0], array[continuous_idxs, :].shape[1])))
         if self.transform == 'standardize':
             array[continuous_idxs, :] = self._standardize_array(array[continuous_idxs, :], cont_dim)
         elif self.transform == 'scale':
@@ -301,7 +361,7 @@ class CMIknnMixed(CondIndTest):
         Parameters
         ----------
         array : array-like
-            data array with X, Y, Z in rows and observations in columns
+            data array with observations in rows and X, Y, Z in columns
 
         xyz : list 
             List that indicates which dimensions belong to which variable, e.g.
@@ -318,11 +378,13 @@ class CMIknnMixed(CondIndTest):
 
         Returns
         -------
-        array : array-like
-            The array with the continuous data transformed. 
-            
+        narray, nxyz, ndata_type, ndiscrete_idx_list : tuple
+            The array with the discrete dimensions one-hot encoded, the
+            matching xyz and data_type, and an indicator of the columns
+            with discrete values.
+
         """
-        
+
         discrete_idx_list = np.where(np.all(data_type == 1, axis=0), 1, 0)
         mixed_idx_list = np.where(np.any(data_type == 1, axis=0), 1, 0)
 
@@ -359,7 +421,6 @@ class CMIknnMixed(CondIndTest):
                 # find categories 
                 categories = np.unique(narray[:, i] * ndata_type[:, i])
                 categories = np.delete(categories, categories == 0.)
-                cont_vars = np.unique(narray[:, i] * (1 - ndata_type[:, i]))
 
                 encoder = OneHotEncoder(categories=[categories], handle_unknown='ignore')
                 xyz_val = nxyz[i]
@@ -387,12 +448,12 @@ class CMIknnMixed(CondIndTest):
     def get_smallest_cluster_size(self, array, data_type=None):
         """Computes the smallest number of samples for each realization 
         of the discrete variables. 
-        Used for computation of the "local" knn. 
-        
+        Used for computation of the "local" knn.
+
         Parameters
         ----------
         array : array-like
-            data array with X, Y, Z in rows and observations in columns
+            data array with observations in rows and X, Y, Z in columns
         
         data_type : array-like
             data array of same shape as array which describes whether variables
@@ -430,9 +491,10 @@ class CMIknnMixed(CondIndTest):
 
     # @jit(forceobj=True)
     def _get_nearest_neighbors_zeroinf_onehot(self, array, xyz, knn,
-                                              data_type=None):
-        """Returns CMI estimate according to [1] with an
-        altered distance metric: the 0-inf metric, which attributes 
+                                              data_type=None, rng=None,
+                                              tree_workers=None):
+        """Returns nearest neighbors according to [Mesner2019]_ with an
+        altered distance metric: the 0-inf metric, which attributes
         infinite distance to points where the values for the discrete dimensions
         do not coincide.
         
@@ -460,17 +522,27 @@ class CMIknnMixed(CondIndTest):
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
+
         Returns
         -------
-        k_xz, k_yz, k_z : tuple of arrays of shape (T,)
-            Nearest neighbors in subspaces.
+        k_tilde, k_xz, k_yz, k_z : tuple of arrays of shape (T,)
+            Nearest neighbors in XYZ, XZ, YZ, and Z subspaces.
         """
         dim, T = array.shape
 
         array = array.astype(np.float64)
         xyz = xyz.astype(np.int32)
 
-        array = self._transform_mixed_data(array, data_type)
+        if tree_workers is None:
+            tree_workers = self.workers
+
+        array = self._transform_mixed_data(array, data_type, rng=rng)
         
         array = array.T
         data_type = data_type.T
@@ -488,7 +560,7 @@ class CMIknnMixed(CondIndTest):
         # Fit trees
         tree_xyz = spatial.cKDTree(narray)
         neighbors = tree_xyz.query(narray, k=knn+1, p=np.inf,
-                                   workers=self.workers,
+                                   workers=tree_workers,
                                    distance_upper_bound=9999999)
         n, k = neighbors[0].shape
         
@@ -499,14 +571,14 @@ class CMIknnMixed(CondIndTest):
                 replacement_idx = np.where(neighbors[0][i] != np.inf)[0][-1]
                 if self.knn_type == 'global':
                     # look at at least one neighbor
-                    r = max(int(replacement_idx * self.perc), 1)
+                    r = min(max(int(replacement_idx * self.perc), 1), replacement_idx)
                 elif self.knn_type == 'cluster_size' or self.knn_type == 'local':
                     r = replacement_idx
                 epsarray[i] = neighbors[0][i, r]
             else:
                 epsarray[i] = neighbors[0][i, knn]
         
-        neighbors_radius_xyz = tree_xyz.query_ball_point(narray, epsarray, p=np.inf, workers=self.workers,)
+        neighbors_radius_xyz = tree_xyz.query_ball_point(narray, epsarray, p=np.inf, workers=tree_workers,)
 
         k_tilde = [len(neighbors_radius_xyz[i]) - 1 if len(neighbors_radius_xyz[i]) > 1 else len(neighbors_radius_xyz[i]) for i in range(len(neighbors_radius_xyz))]
         # k_tilde = [len(neighbors_radius_xyz[i]) for i in range(len(neighbors_radius_xyz))]
@@ -514,16 +586,16 @@ class CMIknnMixed(CondIndTest):
         # compute nearest neighbors in subspaces
         xz = narray[:, xz_indices]
         tree_xz = spatial.cKDTree(xz)
-        k_xz = tree_xz.query_ball_point(xz, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
+        k_xz = tree_xz.query_ball_point(xz, r=epsarray, p=np.inf, workers=tree_workers, return_length=True)
         
         yz = narray[:, yz_indices]
         tree_yz = spatial.cKDTree(yz)
-        k_yz = tree_yz.query_ball_point(yz, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
+        k_yz = tree_yz.query_ball_point(yz, r=epsarray, p=np.inf, workers=tree_workers, return_length=True)
             
         if len(z_indices) > 0:
             z = narray[:, z_indices]
             tree_z = spatial.cKDTree(z)
-            k_z = tree_z.query_ball_point(z, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
+            k_z = tree_z.query_ball_point(z, r=epsarray, p=np.inf, workers=tree_workers, return_length=True)
         else:
             # Number of neighbors is T when z is empty.
             k_z = np.full(T, T, dtype='float')
@@ -535,8 +607,9 @@ class CMIknnMixed(CondIndTest):
         return k_tilde, k_xz, k_yz, k_z
     
     def get_dependence_measure_MSinf(self, array, xyz, 
-                                       data_type=None):
-        """Returns CMI estimate according to Frenzel and Pompe with an
+                                       data_type=None, rng=None,
+                                       tree_workers=None):
+        """Returns CMI estimate according to [Mesner2019]_ with an
         altered distance metric: the 0-inf metric, which attributes 
         infinite distance to points where the values for the discrete dimensions
         do not coincide.
@@ -553,6 +626,13 @@ class CMIknnMixed(CondIndTest):
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
+
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
 
         Returns
         -------
@@ -575,7 +655,8 @@ class CMIknnMixed(CondIndTest):
         else:
             if self.knn_type == 'global':
                 knn = max(1, int(self.knn))
-                self.perc = self.knn
+                # the same neighbor fraction as for knn < 1
+                self.perc = knn / T
             elif self.knn_type == 'cluster_size':
                 knn = max(1, int(self.knn))
             else:
@@ -584,10 +665,10 @@ class CMIknnMixed(CondIndTest):
         knn_tilde, k_xz, k_yz, k_z = self._get_nearest_neighbors_zeroinf_onehot(array=array,
                                                                                  xyz=xyz,
                                                                                  knn=knn,
-                                                                                 data_type=data_type)
-        non_zero = knn_tilde - k_xz - k_yz + k_z
+                                                                                 data_type=data_type,
+                                                                                 rng=rng,
+                                                                                 tree_workers=tree_workers)
         
-        non_zero_count = np.count_nonzero(non_zero) / len(non_zero)
     
         val = (special.digamma(knn_tilde) - special.digamma(k_xz) -
                                            special.digamma(k_yz) +
@@ -603,8 +684,9 @@ class CMIknnMixed(CondIndTest):
 
     # @jit(forceobj=True)
     def _get_nearest_neighbors_MS_one_hot(self, array, xyz, 
-                                          knn, data_type=None):
-        """Returns nearest neighbors according to [1].
+                                          knn, data_type=None, rng=None,
+                                          tree_workers=None):
+        """Returns nearest neighbors according to [Mesner2019]_.
 
         Retrieves the distances eps to the k-th nearest neighbors for every
         sample in joint space XYZ and returns the numbers of nearest neighbors
@@ -630,6 +712,13 @@ class CMIknnMixed(CondIndTest):
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
 
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
+
         Returns
         -------
         k_tilde, k_xz, k_yz, k_z : tuple of arrays of shape (T,)
@@ -641,7 +730,10 @@ class CMIknnMixed(CondIndTest):
         array = array.astype(np.float64)
         xyz = xyz.astype(np.int32)
 
-        array = self._transform_mixed_data(array, data_type)
+        if tree_workers is None:
+            tree_workers = self.workers
+
+        array = self._transform_mixed_data(array, data_type, rng=rng)
         
         array = array.T
         data_type = data_type.T
@@ -660,12 +752,12 @@ class CMIknnMixed(CondIndTest):
             
         # Fit trees
         tree_xyz = spatial.cKDTree(narray)
-        neighbors = tree_xyz.query(narray, k=knn+1, p=np.inf, workers=self.workers)
+        neighbors = tree_xyz.query(narray, k=knn+1, p=np.inf, workers=tree_workers)
         
         epsarray = neighbors[0][:, -1].astype(np.float64)
         
         neighbors_radius_xyz = tree_xyz.query_ball_point(narray, epsarray, p=np.inf, 
-                                                         workers=self.workers)
+                                                         workers=tree_workers)
         
         # search again for neighbors in the radius to find all of them
         # in the discrete case k_tilde can be larger than the given knn
@@ -675,19 +767,19 @@ class CMIknnMixed(CondIndTest):
         xz = narray[:, xz_indices]
         tree_xz = spatial.cKDTree(xz)
         k_xz = tree_xz.query_ball_point(xz, r=epsarray, p=np.inf,
-                                        workers=self.workers, return_length=True)
+                                        workers=tree_workers, return_length=True)
 
         
         yz = narray[:, yz_indices]
         tree_yz = spatial.cKDTree(yz)
         k_yz = tree_yz.query_ball_point(yz, r=epsarray, p=np.inf, 
-                                        workers=self.workers, return_length=True)
+                                        workers=tree_workers, return_length=True)
 
         if len(z_indices) > 0:
             z = narray[:, z_indices]
             tree_z = spatial.cKDTree(z)
             k_z = tree_z.query_ball_point(z, r=epsarray, p=np.inf,
-                                          workers=self.workers, return_length=True)
+                                          workers=tree_workers, return_length=True)
             
         else:
             # Number of neighbors is T when z is empty.
@@ -701,9 +793,10 @@ class CMIknnMixed(CondIndTest):
     
 
     def get_dependence_measure_MS(self, array, xyz,
-                                  data_type=None):
+                                  data_type=None, rng=None,
+                                  tree_workers=None):
         
-        """Returns CMI estimate as described in Messner and Shalizi (2021).
+        """Returns CMI estimate as described in [Mesner2019]_.
         
         Parameters
         ----------
@@ -717,6 +810,13 @@ class CMIknnMixed(CondIndTest):
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
+
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
 
         Returns
         -------
@@ -735,11 +835,11 @@ class CMIknnMixed(CondIndTest):
         knn_tilde, k_xz, k_yz, k_z = self._get_nearest_neighbors_MS_one_hot(array=array,
                                                                             xyz=xyz,
                                                                             knn=knn,
-                                                                            data_type=data_type)
+                                                                            data_type=data_type,
+                                                                            rng=rng,
+                                                                            tree_workers=tree_workers)
             
-        non_zero = knn_tilde - k_xz - k_yz + k_z
         
-        non_zero_count = np.count_nonzero(non_zero) / len(non_zero)
         
         val = (special.digamma(knn_tilde) - special.digamma(k_xz) -
                                            special.digamma(k_yz) +
@@ -759,7 +859,7 @@ class CMIknnMixed(CondIndTest):
                                           discrete_idxs, 
                                           continuous_idxs, 
                                           total_num_samples, 
-                                          knn):
+                                          knn, tree_workers=None):
         # select data for which the discrete values are the given ones
         current_array = array[np.sum(array[:, discrete_idxs] == discrete_values, 
                                      axis=-1) == len(discrete_idxs)]
@@ -773,30 +873,34 @@ class CMIknnMixed(CondIndTest):
         # if we have more samples than knns and samples are not purely discrete, we can
         # compute CMI
         if len(continuous_idxs) > 0 and T > knn:
-            val_continuous_entropy = self._compute_continuous_entropy(current_array[:, continuous_idxs], knn)
+            val_continuous_entropy = self._compute_continuous_entropy(
+                current_array[:, continuous_idxs], knn, tree_workers=tree_workers)
         else:
             val_continuous_entropy = 0.
 
         prob = float(T) / total_num_samples
 
-        # multiply by probabilities of occurence
+        # multiply by probabilities of occurrence
         val_continuous_entropy *= prob
-        # compute entropy for that occurence
+        # compute entropy for that occurrence
         val_discrete_entropy = prob * np.log(prob)
 
         return val_continuous_entropy, val_discrete_entropy
 
-    def _compute_continuous_entropy(self, array, knn):
+    def _compute_continuous_entropy(self, array, knn, tree_workers=None):
         T, dim = array.shape
         if T == 1:
             return 0.
+
+        if tree_workers is None:
+            tree_workers = self.workers
 
         if knn < 1:
             knn = int(max(np.rint(knn * T), 1))
             
         tree = spatial.cKDTree(array)
         epsarray = tree.query(array, k=[knn+1], p=np.inf, 
-                              workers=self.workers,
+                              workers=tree_workers,
                               eps=0.)[0][:, 0].astype(np.float64)
         epsarray = epsarray[epsarray != 0]
         num_non_zero = len(epsarray)
@@ -810,8 +914,9 @@ class CMIknnMixed(CondIndTest):
 
 
     def get_dependence_measure_ZMADG(self, array, xyz,
-                                           data_type=None):
-        """Returns CMI estimate as described in [2].
+                                           data_type=None, rng=None,
+                                           tree_workers=None):
+        """Returns CMI estimate as described in [Zan2022]_.
         
         Parameters
         ----------
@@ -825,6 +930,13 @@ class CMIknnMixed(CondIndTest):
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
+
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
 
         Returns
         -------
@@ -842,7 +954,7 @@ class CMIknnMixed(CondIndTest):
         array = array.astype(np.float64)
         xyz = xyz.astype(np.int32)
         
-        array = self._transform_mixed_data(array, data_type)
+        array = self._transform_mixed_data(array, data_type, rng=rng)
         
         array = array.T
         data_type = data_type.T
@@ -919,11 +1031,12 @@ class CMIknnMixed(CondIndTest):
                 xyz_cont_entropy, xyz_disc_entropy = self._compute_entropies_for_discrete_entry(array, entry,
                                                                        discrete_xyz_idx, 
                                                                        continuous_xyz_idx, 
-                                                                       T, knn)
+                                                                       T, knn,
+                                                                       tree_workers=tree_workers)
                 xyz_cmi += xyz_cont_entropy
                 xyz_entropy -= xyz_disc_entropy
         else:
-            xyz_cmi = self._compute_continuous_entropy(array, knn)
+            xyz_cmi = self._compute_continuous_entropy(array, knn, tree_workers=tree_workers)
             xyz_entropy = 0.
             
         h_xyz = xyz_cmi + xyz_entropy
@@ -936,11 +1049,13 @@ class CMIknnMixed(CondIndTest):
                 xz_cont_entropy, xz_disc_entropy = self._compute_entropies_for_discrete_entry(array[:, xz_indices], entry, 
                                                                      discrete_xz_idx, 
                                                                      continuous_xz_idx, 
-                                                                     T, knn)
+                                                                     T, knn,
+                                                                     tree_workers=tree_workers)
                 xz_cmi += xz_cont_entropy
                 xz_entropy -= xz_disc_entropy
         else:
-            xz_cmi = self._compute_continuous_entropy(array[:, xz_indices], knn)
+            xz_cmi = self._compute_continuous_entropy(array[:, xz_indices], knn,
+                                                      tree_workers=tree_workers)
             xz_entropy = 0.
     
         h_xz = xz_cmi + xz_entropy
@@ -954,11 +1069,13 @@ class CMIknnMixed(CondIndTest):
                 yz_cont_entropy, yz_disc_entropy = self._compute_entropies_for_discrete_entry(array[:, yz_indices], entry, 
                                                                      discrete_yz_idx, 
                                                                      continuous_yz_idx, 
-                                                                     T, knn)
+                                                                     T, knn,
+                                                                     tree_workers=tree_workers)
                 yz_cmi += yz_cont_entropy
                 yz_entropy -= yz_disc_entropy
         else:
-            yz_cmi = self._compute_continuous_entropy(array[:, yz_indices], knn)
+            yz_cmi = self._compute_continuous_entropy(array[:, yz_indices], knn,
+                                                      tree_workers=tree_workers)
             yz_entropy = 0.
 
         h_yz = yz_cmi + yz_entropy
@@ -973,11 +1090,13 @@ class CMIknnMixed(CondIndTest):
                                                                    entry, 
                                                                    discrete_z_idx, 
                                                                    continuous_z_idx, 
-                                                                   T, knn)
+                                                                   T, knn,
+                                                                   tree_workers=tree_workers)
                 z_cmi += z_cont_entropy
                 z_entropy -= z_disc_entropy
         else:
-            z_cmi = self._compute_continuous_entropy(array[:, z_indices], knn)
+            z_cmi = self._compute_continuous_entropy(array[:, z_indices], knn,
+                                                     tree_workers=tree_workers)
             z_entropy = 0.
 
         h_z = z_cmi + z_entropy
@@ -989,72 +1108,14 @@ class CMIknnMixed(CondIndTest):
             if val < 0.:
                 val = 0.
                 
-        entropies = (xz_cmi, yz_cmi, xyz_cmi, z_cmi, xz_entropy, yz_entropy, xyz_entropy, z_entropy)
 
         return val
     
-    def _get_p_value(self, val, array, xyz, T, dim,
-                         data_type=None,
-                         sig_override=None):
-        """
-        Returns the p-value from whichever significance function is specified
-        for this test. If an override is used, then it will call a different
-        function then specified by self.significance
-
-        Parameters
-        ----------
-        val : float
-            Test statistic value.
-
-        array : array-like
-            data array with X, Y, Z in rows and observations in columns
-
-        xyz : array of ints
-            XYZ identifier array of shape (dim,).
-
-        T : int
-            Sample length
-
-        dim : int
-            Dimensionality, ie, number of features.
-            
-       data_type : array-like
-            Binary data array of same shape as array which describes whether 
-            individual samples in a variable (or all samples) are continuous 
-            or discrete: 0s for continuous variables and 1s for discrete variables.
-
-        sig_override : string
-            Must be in 'analytic', 'shuffle_test', 'fixed_thres'
-
-        Returns
-        -------
-        pval : float or numpy.nan
-            P-value.
-        """
-        # Defaults to the self.significance member value
-        use_sig = self.significance
-        if sig_override is not None:
-            use_sig = sig_override
-        # Check if we are using the analytic significance
-        if use_sig == 'analytic':
-            pval = self.get_analytic_significance(value=val, T=T, dim=dim, xyz=xyz)
-        # Check if we are using the shuffle significance
-        elif use_sig == 'shuffle_test':
-            pval = self.get_shuffle_significance(array=array,
-                                                 xyz=xyz,
-                                                 value=val, 
-                                                 data_type=data_type)
-        # Check if we are using the fixed_thres significance
-        elif use_sig == 'fixed_thres':
-            # Determined outside then
-            pval = None
-        else:
-            raise ValueError("%s not known." % self.significance)
-        return pval
-
     def get_dependence_measure(self, array, xyz, 
-                               data_type=None):
+                               data_type=None, rng=None,
+                               tree_workers=None):
         """Calls the appropriate function to estimate CMI.
+
         Parameters
         ----------
         array : array-like
@@ -1068,6 +1129,13 @@ class CMIknnMixed(CondIndTest):
             are continuous or discrete: 0s for continuous variables and 
             1s for discrete variables
 
+        rng : numpy.random.Generator, optional (default: None)
+            Random number generator for the tie-breaking noise. If None,
+            ``self.random_state`` is used.
+        tree_workers : int, optional (default: None)
+            Number of workers for the scipy cKDTree queries. If None,
+            ``self.workers`` is used.
+
         Returns
         -------
         val : float
@@ -1075,62 +1143,53 @@ class CMIknnMixed(CondIndTest):
         """
         # check that data is really mixed
         if data_type is None:
-            raise ValueError("Type mask cannot be none for CMIknnMixed!")
+            raise ValueError("Type mask cannot be None for CMIknnMixed!")
         if np.sum(data_type) > data_type.size:
             raise ValueError("Type mask contains other values than 0 and 1!")
 
         if self.estimator == 'MS':
             return self.get_dependence_measure_MS(array,
                                                   xyz,
-                                                  data_type)
+                                                  data_type,
+                                                  rng=rng,
+                                                  tree_workers=tree_workers)
         elif self.estimator == 'ZMADG':
             return self.get_dependence_measure_ZMADG(array,
                                                            xyz,
-                                                           data_type)
+                                                           data_type,
+                                                           rng=rng,
+                                                           tree_workers=tree_workers)
         elif self.estimator == 'MSinf':
             return self.get_dependence_measure_MSinf(array,
                                                        xyz,
-                                                       data_type)
+                                                       data_type,
+                                                       rng=rng,
+                                                       tree_workers=tree_workers)
         else:
             raise ValueError('No such estimator available!')
             
     # @jit(forceobj=True)
     def get_restricted_permutation(self, T, shuffle_neighbors, neighbors, order):
 
-        restricted_permutation = np.zeros(T, dtype=np.int32)
-        used = np.array([], dtype=np.int32)
-
-        for sample_index in order:
-            # neighbors_to_use = np.unique(neighbors[sample_index, :])
-            neighbors_to_use = neighbors[sample_index]
-            m = 0
-            # use = neighbors[sample_index, m]
-            use = neighbors_to_use[m]
-            while ((use in used) and (m < shuffle_neighbors - 1)):
-                m += 1
-                use = neighbors_to_use[m]
-                # use = neighbors[sample_index, m]
-
-            restricted_permutation[sample_index] = use
-            used = np.append(used, use)
-
-        return restricted_permutation
+        return _restricted_permutation(T, shuffle_neighbors, neighbors, order)
 
 
-    # @jit(forceobj=True)
-    def _generate_random_permutation(self, array, neighbors, x_indices, data_type):
+    def _generate_random_permutation(self, array, neighbors, x_indices, data_type,
+                                     rng=None):
 
         T, dim = array.shape
+        if rng is None:
+            rng = self.random_state
         # Generate random order in which to go through indices loop in
         # next step
-        order = self.random_state.permutation(T).astype(np.int32)
+        order = rng.permutation(T).astype(np.int32)
 
         n = np.empty(neighbors.shape[0], dtype=object)
 
         for i in range(neighbors.shape[0]):
             v = np.unique(neighbors[i])
             # Shuffle neighbor indices for each sample index
-            self.random_state.shuffle(v)
+            rng.shuffle(v)
             n[i] = v
 
         # Select a series of neighbor indices that contains as few as
@@ -1150,8 +1209,27 @@ class CMIknnMixed(CondIndTest):
             data_type_shuffled[:, i] = data_type[restricted_permutation, i]
 
         return array_shuffled, data_type_shuffled
+
+    def _cmiknn_mixed_shuffle_surrogate(self, seed, array, xyz,
+                                        valid_neighbors, x_indices, data_type,
+                                        tree_workers=1):
+        """Compute one shuffle surrogate CMI value with deterministic RNG."""
+        rng = np.random.default_rng(seed)
+        array_shuffled, data_type_shuffled = self._generate_random_permutation(
+            array,
+            valid_neighbors,
+            x_indices=x_indices,
+            data_type=data_type,
+            rng=rng,
+        )
+        return self.get_dependence_measure(
+            array_shuffled.T,
+            xyz,
+            data_type=data_type_shuffled.T,
+            rng=rng,
+            tree_workers=tree_workers,
+        )
     
-    # @jit(forceobj=True)
     def compute_perm_null_dist(self, array, xyz,
                                data_type=None):
          # max_neighbors = max(1, int(max_neighbor_ratio*T))
@@ -1162,7 +1240,6 @@ class CMIknnMixed(CondIndTest):
                                                                                        xyz, 
                                                                                        data_type,
                                                                                        zero_inf=True)
-        x_indices = np.where(nxyz == 0)[0]
         z_indices = np.where(nxyz == 2)[0]
 
         if self.verbosity > 2:
@@ -1188,20 +1265,38 @@ class CMIknnMixed(CondIndTest):
         valid_neighbors = np.multiply(valid_neighbors, np.expand_dims(np.arange(valid_neighbors.shape[0]), axis=-1))
 
         valid_neighbors[neighbors[0] != np.inf] = neighbors[1][neighbors[0] != np.inf]
-        
-        null_dist = np.zeros(self.sig_samples)
 
-        for sam in range(self.sig_samples):
-            # permute un-encoded array using the valud neighbors list
-            array_shuffled, data_type_shuffled = self._generate_random_permutation(array, 
-                                                                                   valid_neighbors, 
-                                                                                   x_indices=np.where(xyz == 0)[0],
-                                                                                   data_type=data_type)
-            
-            # use array instead of narray to avoid double encoding
-            null_dist[sam] = self.get_dependence_measure(array_shuffled.T,
-                                                            xyz,
-                                                            data_type=data_type_shuffled.T)
+        T = array.shape[0]
+        effective_n_jobs = self._effective_surrogate_n_jobs(T)
+        tree_workers = 1 if effective_n_jobs != 1 else self.workers
+        seeds = self.random_state.integers(
+            0, np.iinfo(np.int32).max, size=self.sig_samples)
+        x_perm_indices = np.where(xyz == 0)[0]
+
+        if effective_n_jobs == 1:
+            null_dist = np.zeros(self.sig_samples)
+            for sam, seed in enumerate(seeds):
+                null_dist[sam] = self._cmiknn_mixed_shuffle_surrogate(
+                    seed=seed,
+                    array=array,
+                    xyz=xyz,
+                    valid_neighbors=valid_neighbors,
+                    x_indices=x_perm_indices,
+                    data_type=data_type,
+                    tree_workers=tree_workers,
+                )
+        else:
+            null_dist = np.array(Parallel(n_jobs=effective_n_jobs)(
+                delayed(self._cmiknn_mixed_shuffle_surrogate)(
+                    seed=seed,
+                    array=array,
+                    xyz=xyz,
+                    valid_neighbors=valid_neighbors,
+                    x_indices=x_perm_indices,
+                    data_type=data_type,
+                    tree_workers=tree_workers,
+                ) for seed in seeds
+            ))
         return null_dist
     
     # @jit(forceobj=True)
@@ -1216,7 +1311,8 @@ class CMIknnMixed(CondIndTest):
         dependencies of X and Y with Z. Here the parameter shuffle_neighbors is
         used to permute only those values :math:`x_i` and :math:`x_j` for which
         :math:`z_j` is among the nearest neighbors of :math:`z_i`. If Z is
-        empty, the block-shuffle test is used.
+        empty, X is shuffled by a plain random permutation, or, if
+        ``sig_blocklength`` is an integer, by blocks of this length.
 
         Parameters
         ----------
@@ -1228,18 +1324,22 @@ class CMIknnMixed(CondIndTest):
 
         value : number
             Value of test statistic for unshuffled estimate.
-        
+
+        return_null_dist : bool
+            Whether to additionally return the full null distribution along
+            with the p-value.
+
         data_type : array-like
             data array of same shape as array which describes whether variables
-            are continuous or discrete: 0s for continuous variables and 
+            are continuous or discrete: 0s for continuous variables and
             1s for discrete variables
-        
+
         Returns
         -------
         pval : float
             p-value
         """
-            
+
         dim, T = array.shape
         array = array.T
         data_type = data_type.T
@@ -1249,14 +1349,24 @@ class CMIknnMixed(CondIndTest):
         if len(z_indices) > 0 and self.shuffle_neighbors < T:
             null_dist = self.compute_perm_null_dist(array, xyz, data_type)
         else:
+            # Empty Z: plain permutation (block length 1) unless a block
+            # length is given explicitly.
             null_dist = \
                     self._get_shuffle_dist(array.T, xyz,
                                            sig_samples=self.sig_samples,
-                                           sig_blocklength=self.sig_blocklength,
+                                           sig_blocklength=(
+                                               1 if self.sig_blocklength is None
+                                               else self.sig_blocklength),
                                            data_type=data_type.T,
                                            verbosity=self.verbosity)
 
-        pval = float(np.sum(null_dist >= value) + 1) / (self.sig_samples + 1)
+        if self.null_fit == 'normal':
+            mu, sigma = stats.norm.fit(null_dist)
+            pval = float(stats.norm.sf(value, loc=mu, scale=sigma))
+        elif self.null_fit == 'gamma':
+            pval = _gamma_mom_pvalue(value, null_dist)
+        else:
+            pval = float(np.sum(null_dist >= value) + 1) / (self.sig_samples + 1)
 
         if return_null_dist:
             # Sort
@@ -1282,18 +1392,14 @@ class CMIknnMixed(CondIndTest):
         xyz : array of ints
             XYZ identifier array of shape (dim,).
 
-        dependence_measure : object
-           Dependence measure function must be of form
-           dependence_measure(array, xyz) and return a numeric value
-
-        sig_samples : int, optional (default: 100)
+        sig_samples : int
             Number of samples for shuffle significance test.
 
         sig_blocklength : int, optional (default: None)
             Block length for block-shuffle significance test. If None, the
             block length is determined from the decay of the autocovariance as
-            explained in [1]_.
-            
+            explained in [1].
+
         data_type : array-like
             data array of same shape as array which describes whether variables
             are continuous or discrete: 0s for continuous variables and 
@@ -1305,7 +1411,7 @@ class CMIknnMixed(CondIndTest):
         Returns
         -------
         null_dist : array of shape (sig_samples,)
-            Contains the sorted test statistic values estimated from the
+            Contains the test statistic values estimated from the
             shuffled arrays.
         """
         dim, T = array.shape
@@ -1369,29 +1475,84 @@ class CMIknnMixed(CondIndTest):
 
         return null_dist
 
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns a cross-validation-based score for nearest-neighbor models.
 
-if __name__ == '__main__':
-    
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    import tigramite.data_processing as pp
-    import numpy as np
+        Fits a nearest-neighbor model of the parents to variable j (a
+        regression for a continuous j, a classification for a discrete j;
+        continuous predictors standardized, discrete parents one-hot encoded)
+        and returns minus the mean cross-validated R^2, respectively
+        accuracy (lower is better). Used to optimise pc_alpha.
 
-    from tigramite.independence_tests.cmiknn import CMIknn
+        Parameters
+        ----------
+        j : int
+            Index of target variable in data array.
 
-    random_state = np.random.default_rng(seed=None)
-    cmi = CMIknnMixed(seed=None)
+        parents : list
+            List of form [(0, -1), (3, -2), ...] containing parents.
 
-    T = 500
-    dimz = 1
+        tau_max : int, optional (default: 0)
+            Maximum time lag. This may be used to make sure that estimates for
+            different lags in X, Z, all have the same sample size.
 
-    # Continuous data
-    z = random_state.standard_normal((T, dimz))
-    x = random_state.standard_normal(T).reshape(T, 1)
-    y = (5.*z[:,0] + 0.*x[:,0] + random_state.standard_normal(T)).reshape(T, 1)
+        criterion : str, optional (default: 'bic')
+            Not used: the score is cross-validated, which, like AIC, measures
+            predictive accuracy. Accepted for a uniform signature across
+            tests.
 
-    print(cmi.get_dependence_measure_raw(x=x,y=y,z=z, 
-        x_type=np.zeros(x.shape), y_type=np.zeros(y.shape), z_type=np.zeros(z.shape) ))
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
 
-    print(cmi.run_test_raw(x=x,y=y,z=z, 
-        x_type=np.zeros(x.shape), y_type=np.zeros(y.shape), z_type=np.zeros(z.shape) ))
+        Returns
+        -------
+        score : float
+            Model score (lower is better).
+        """
+        from sklearn.neighbors import KNeighborsRegressor, KNeighborsClassifier
+        from sklearn.model_selection import cross_val_score
+
+        array, xyz, type_array = self._get_model_selection_array(
+            j, parents, tau_max, cut_off)
+        dim, T = array.shape
+        if type_array is None:
+            type_array = np.zeros(array.shape, dtype='int')
+        array = array.astype(np.float64)
+
+        iy = np.where(xyz == 1)[0][0]
+        target = array[iy]
+        y_discrete = np.max(type_array[iy]) == 1
+
+        columns = []
+        for i in np.where(xyz == 2)[0]:
+            if np.max(type_array[i]) == 1:
+                columns.append(OneHotEncoder(sparse_output=False).fit_transform(
+                    array[i].reshape(-1, 1)))
+            else:
+                col = array[i] - array[i].mean()
+                if col.std() != 0.:
+                    col /= col.std()
+                columns.append(col.reshape(-1, 1))
+        if columns:
+            predictor_array = np.hstack(columns)
+        else:
+            # Regressing on ones if empty parents
+            predictor_array = np.ones((T, 1))
+
+        if self.knn < 1:
+            knn_here = max(1, int(self.knn * T))
+        else:
+            knn_here = max(1, int(self.knn))
+
+        if y_discrete:
+            model = KNeighborsClassifier(n_neighbors=knn_here)
+            target = target.astype(int)
+        else:
+            target = target - target.mean()
+            if target.std() != 0.:
+                target /= target.std()
+            model = KNeighborsRegressor(n_neighbors=knn_here)
+        scores = cross_val_score(estimator=model, X=predictor_array, y=target,
+                                 cv=self.model_selection_folds)
+        return -scores.mean()

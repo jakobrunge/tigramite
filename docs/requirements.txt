@@ -1,0 +1,18 @@
+# Documentation build dependencies (Sphinx toolchain + tigramite's lighter
+# runtime deps needed for autodoc to import the modules). The heavy GPU/Torch
+# stack (torch, gpytorch, linear_operator) is mocked in conf.py instead.
+sphinx>=7
+# docutils (pulled in by Sphinx) before 0.23.1 has a TeX injection in its
+# LaTeX writer (GHSA-c3cf-rq9c-2hg9); the docs are built as HTML only.
+docutils>=0.23.1
+furo
+myst-nb
+sphinx-copybutton
+numpy>=1.26
+scipy>=1.10.0
+scikit-learn>=1.2
+matplotlib>=3.7.0
+seaborn>=0.12.2
+joblib>=1.2.0
+ortools>=9.2
+six

@@ -1,11 +1,20 @@
+"""Tigramite causal discovery for time series."""
+
+# Authors: Andreas Gerhardus, Jakob Runge
+#
+# License: GNU General Public License v3.0
+
 import numpy as np
-from itertools import product, combinations
 from copy import deepcopy
+from itertools import product, combinations
 
 from .pcmci_base import PCMCIbase
+from ._pag_common import _PAGHelpers
+from tigramite._too_few_samples import reports_untestable
+from tigramite.results import discovery_run
 
-class LPCMCI(PCMCIbase):
-    r""" LPCMCI is an algorithm for causal discovery in large-scale times series that allows for latent confounders and
+class LPCMCI(_PAGHelpers, PCMCIbase):
+    r""" LPCMCI is an algorithm for causal discovery in large-scale time series that allows for latent confounders and
     learns lag-specific causal relationships. The algorithm is introduced and explained in:
 
     [1] Gerhardus, A. & Runge, J. High-recall causal discovery for autocorrelated time series with latent confounders.
@@ -16,157 +25,24 @@ class LPCMCI(PCMCIbase):
     We actually invite feedback on which work best in applications and numerical experiments.
     The main function, which applies the algorithm, is 'run_lpcmci'.
 
-    Parameters passed to the constructor:
+    Parameters
+    ----------
+    dataframe : data object
+        Tigramite dataframe object that contains the time series dataset \bold{X}
+    cond_ind_test : conditional independence test object
+        A conditional independence test object that specifies which conditional independence test CI is to be used
+    verbosity : int, optional (default: 0)
+        Controls the verbose output of self.run_lpcmci() and the functions it calls.
 
-    - dataframe: Tigramite dataframe object that contains the the time series dataset \bold{X}
-    
-    - cond_ind_test: A conditional independence test object that specifies which conditional independence test CI is to be used
-    
-    - verbosity: Controls the verbose output self.run_lpcmci() and the function it calls.
-
-    Parameters passed to self.run_lpcmci(): 
-    Note: The default values are still being tuned and some parameters might be removed in the future.
-    
-    - link_assumptions: dict or None
-        Two-level nested dictionary such that link_assumptions[j][(i, lag_i)], where 0 <= j, i <= N-1 (with N the number of component
-        time series) and -tau_max <= lag_i <= -tau_min, is a string which specifies background knowledge about the link from X^i_{t+lag_i} to
-        X^j_t. These are the possibilities for this string and the corresponding claim:
-            
-            '-?>'   : X^i_{t+lag_i} is an ancestor of X^j_t.
-            '-->'   : X^i_{t+lag_i} is an ancestor of X^j_t, and there is a link between X^i_{t+lag_i} and X^j_t
-            '<?-'   : Only allowed for lag_i = 0. X^j_t is an ancestor of X^i_t.
-            '<--'   : Only allowed for lag_i = 0. X^j_t is an ancestor of X^i_t, and there is a link between X^i_t and X^j_t
-            '<?>'   : Neither X^i_{t+lag_i} is an ancestor of X^j_t nor the other way around
-            '<->'   : Neither X^i_{t+lag_i} is an ancestor of X^j_t nor the other way around, and there is a link between X^i_{t+lag_i} and X^j_t
-            'o?>'   : X^j_t is not an ancestor of X^i_{t+lag_i} (for lag_i < 0 this background knowledge is (for the default settings of self.run_lpcmci()) imposed automatically)
-            'o->'   : X^j_t is not an ancestor of X^i_{t+lag_i}, and there is a link between X^i_{t+lag_i} and X^j_t
-            '<?o'   : Only allowed for lag_i = 0. X^i_t is not an ancestor of X^j_t
-            '<-o'   : Only allowed for lag_i = 0. X^i_t is not an ancestor of X^j_t, and there is a link between X^i_t and X^j_t
-            'o-o'   : Only allowed for lag_i = 0. There is a link between X^i_t and X^j_t
-            'o?o'   : Only allowed for lag_i = 0. No claim is made
-            ''      : There is no link between X^i_{t+lag_i} and X^j_t.
-
-        Another way to specify the absent link is if the form of the link between (i, lag_i) and (j, 0) is not specified by the dictionary, that is, if either
-        link_assumptions[j] does not exist or link_assumptions[j] does exist but link_assumptions[j][(i, lag_i)] does
-        not exist, then the link between (i, lag_i) and (j, 0) is assumed to be absent.
-    
-    - tau_min: The assumed minimum time lag, i.e., links with a lag smaller
-      than tau_min are assumed to be absent.
-    
-    - tau_max: The maximum considered time lag, i.e., the algorithm learns a
-      DPAG on a time window [t-\taumax, t] with \tau_max + 1 time steps. It
-      is *not* assumed that in the underlying time series DAG there are no
-      links with a lag larger than \tau_max.
-    
-    - pc_alpha: The significance level of conditional independence tests
-    
-    - n_preliminary_iterations: Determines the number of iterations in the
-      preliminary phase of LPCMCI, corresponding to the 'k' in LPCMCI(k) in
-      [1].
-    
-    - max_cond_px: Consider a pair of variables (X^i_{t-\tau}, X^j_t)
-      with \tau > 0. In Algorithm S2 in [1] (here this is
-      self._run_ancestral_removal_phase()), the algorithm does not test for
-      conditional independence given subsets of apds_t(X^i_{t-\tau}, X^j_t, C
-      (G)) of cardinality higher than max_cond_px. In Algorithm S3 in [1]
-      (here this is self._run_non_ancestral_removal_phase()), the algorithm
-      does not test for conditional independence given subsets of napds_t
-      (X^i_{t-\tau}, X^j_t, C(G)) of cardinality higher than max_cond_px.
-    
-    - max_p_global: Restricts all conditional independence tests to
-      conditioning sets with cardinality smaller or equal to max_p_global
-    
-    - max_p_non_ancestral: Restricts all conditional independence tests in the
-      second removal phase (here this is self._run_dsep_removal_phase()) to
-      conditioning sets with cardinality smaller or equal to max_p_global
-    
-    - max_q_global: For each ordered pair (X^i_{t-\tau}, X^j_t) of adjacent
-      variables and for each cardinality of the conditioning sets test at
-      most max_q_global many conditioning sets (when summing over all tested
-      cardinalities more than max_q_global tests may be made)
-    
-    - max_pds_set: In Algorithm S3 (here this is
-      self._run_non_ancestral_removal_phase()), the algorithm tests for
-      conditional independence given subsets of the relevant napds_t sets. If
-      for a given link the set napds_t(X^j_t, X^i_{t-\tau}, C(G)) has more
-      than max_pds_set many elements (or, if the link is also tested in the
-      opposite directed, if napds_t(X^i_{t-\tau}, X^j_t, C(G)) has more than
-      max_pds_set elements), this link is not tested.
-    
-    - prelim_with_collider_rules: If True: As in pseudocode If False: Line 22
-      of Algorithm S2 in [1] is replaced by line 18 of Algorithm S2 when
-      Algorithm S2 is called from the preliminary phase (not in the last
-      application of Algorithm S2 directly before Algorithm S3 is applied)
-    
-    - parents_of_lagged: If True: As in pseudocode If False: The default
-      conditioning set is pa(X^j_t, C(G)) rather than pa({X^j_t, X^i_
-      {t-\tau}, C(G)) for tau > 0
-    
-    - prelim_only: If True, stop after the preliminary phase. Can be used for
-      detailed performance analysis
-    
-    - break_once_separated: If True: As in pseudocode If False: The break
-      commands are removed from Algorithms S2 and S3 in in [1]
-    
-    - no_non_ancestral_phase: If True, do not execute Algorithm S3. Can be
-      used for detailed performance analysis
-    
-    - use_a_pds_t_for_majority: If True: As in pseudocode If False: The search
-      for separating sets instructed by the majority rule is made given
-      subsets adj(X^j_t, C(G)) rather than subsets of apds_t(X^j_t, X^i_
-      {t-\tau}, C(G))
-    
-    - orient_contemp:
-        If orient_contemp == 1: As in pseudocode of Algorithm S2 in [1]
-        If orient_contemp == 2: Also orient contemporaneous links in line 18 of Algorithm S2
-        If orient_comtemp == 0: Also not orient contemporaneous links in line 22 of Algorithm S2
-    
-    - update_middle_marks:
-        If True: As in pseudoce of Algorithms S2 and S3 in [1]
-        If False: The MMR rule is not applied
-    
-    - prelim_rules:
-        If prelim_rules == 1: As in pseudocode of Algorithm S2 in [1]
-        If prelim_rules == 0: Exclude rules R9^prime and R10^\prime from line 18 in Algorithm S2
-    
-    - fix_all_edges_before_final_orientation: When one of max_p_global,
-      max_p_non_ancestral, max_q_global or max_pds_set is not np.inf, the
-      algorithm may terminate although not all middle marks are empty. All
-      orientation rules are nevertheless sound, since the rules always check
-      for the appropriate middle marks. If
-      fix_all_edges_before_final_orientation is True, all middle marks are
-      set to the empty middle mark by force, followed by another application
-      of the rules.
-    
-    - auto_first: If True: As in pseudcode of Algorithms S2 and S3 in [1] If
-      False: Autodependency links are not prioritized even before
-      contemporaneous links
-    
-    - remember_only_parents:
-        If True: As in pseudocode of Algorithm 1
-        If False: If X^i_{t-\tau} has been marked as ancestor of X^j_t at any point of a preliminary iteration but the link between
-        X^i_{t-\tau} and X^j_t was removed later, the link is nevertheless initialized with a tail at X^i_{t-\tau} in the re-initialization
-    
-    - no_apr:
-        If no_apr == 0: As in pseudcode of Algorithms S2 and S3 in [1]
-        If no_apr == 1: The APR is not applied by Algorithm S2, except in line 22 of its last call directly before the call of Algorithm S3
-        If no_apr == 2: The APR is never applied
-
-    Return value of self.run_lpcmci():
-        graph : array of shape (N, N, tau_max+1)
-            Resulting DPAG, representing the learned causal relationships.
-        val_matrix : array of shape (N, N, tau_max+1)
-            Estimated matrix of test statistic values regarding adjacencies.
-        p_matrix : array of shape [N, N, tau_max+1]
-            Estimated matrix of p-values regarding adjacencies.
-
+    Notes
+    -----
     A note on middle marks: For convenience (to have strings of the same
     lengths) we here internally denote the empty middle mark by '-'.  For
     post-processing purposes all middle marks are set to the empty middle
     mark (here '-').
     
     A note on wildcards: The middle mark wildcard \ast and the edge mark
-    wildcard are here represented as '*'', the edge mark wildcard \star
+    wildcard are here represented as '*', the edge mark wildcard \star
     as '+'.
     """
 
@@ -181,11 +57,13 @@ class LPCMCI(PCMCIbase):
                         cond_ind_test=cond_ind_test,
                         verbosity=verbosity)
 
+    @discovery_run()
+    @reports_untestable()
     def run_lpcmci(self,
                     link_assumptions = None,
                     tau_min = 0,
                     tau_max = 1, 
-                    pc_alpha = 0.05,
+                    pc_alpha = 0.01,
                     n_preliminary_iterations = 1,
                     max_cond_px = 0,
                     max_p_global = np.inf,
@@ -205,8 +83,167 @@ class LPCMCI(PCMCIbase):
                     auto_first = True,
                     remember_only_parents = True,
                     no_apr = 0):
-        """Run LPCMCI on the dataset and with the conditional independence test passed to the class constructor and with the
-        options passed to this function."""
+        r"""Run LPCMCI on the dataset and with the conditional independence test passed to the class constructor and with the
+        options passed to this function.
+
+        Note: The default values are still being tuned and some parameters might be removed in the future.
+
+        Parameters
+        ----------
+        link_assumptions : dict or None, optional (default: None)
+            Two-level nested dictionary such that link_assumptions[j][(i, lag_i)], where 0 <= j, i <= N-1 (with N the number of component
+            time series) and -tau_max <= lag_i <= -tau_min, is a string which specifies background knowledge about the link from X^i_{t+lag_i} to
+            X^j_t. These are the possibilities for this string and the corresponding claim:
+
+                '-?>'   : X^i_{t+lag_i} is an ancestor of X^j_t.
+                '-->'   : X^i_{t+lag_i} is an ancestor of X^j_t, and there is a link between X^i_{t+lag_i} and X^j_t
+                '<?-'   : Only allowed for lag_i = 0. X^j_t is an ancestor of X^i_t.
+                '<--'   : Only allowed for lag_i = 0. X^j_t is an ancestor of X^i_t, and there is a link between X^i_t and X^j_t
+                '<?>'   : Neither X^i_{t+lag_i} is an ancestor of X^j_t nor the other way around
+                '<->'   : Neither X^i_{t+lag_i} is an ancestor of X^j_t nor the other way around, and there is a link between X^i_{t+lag_i} and X^j_t
+                'o?>'   : X^j_t is not an ancestor of X^i_{t+lag_i} (for lag_i < 0 this background knowledge is (for the default settings of self.run_lpcmci()) imposed automatically)
+                'o->'   : X^j_t is not an ancestor of X^i_{t+lag_i}, and there is a link between X^i_{t+lag_i} and X^j_t
+                '<?o'   : Only allowed for lag_i = 0. X^i_t is not an ancestor of X^j_t
+                '<-o'   : Only allowed for lag_i = 0. X^i_t is not an ancestor of X^j_t, and there is a link between X^i_t and X^j_t
+                'o-o'   : Only allowed for lag_i = 0. There is a link between X^i_t and X^j_t
+                'o?o'   : Only allowed for lag_i = 0. No claim is made
+                ''      : There is no link between X^i_{t+lag_i} and X^j_t.
+
+            Another way to specify the absent link is if the form of the link between (i, lag_i) and (j, 0) is not specified by the dictionary, that is, if either
+            link_assumptions[j] does not exist or link_assumptions[j] does exist but link_assumptions[j][(i, lag_i)] does
+            not exist, then the link between (i, lag_i) and (j, 0) is assumed to be absent.
+
+        tau_min : int, optional (default: 0)
+            The assumed minimum time lag, i.e., links with a lag smaller
+            than tau_min are assumed to be absent.
+
+        tau_max : int, optional (default: 1)
+            The maximum considered time lag, i.e., the algorithm learns a
+            DPAG on a time window [t-\tau_max, t] with \tau_max + 1 time steps. It
+            is *not* assumed that in the underlying time series DAG there are no
+            links with a lag larger than \tau_max.
+
+        pc_alpha : float, optional (default: 0.01)
+            The significance level of conditional independence tests
+
+        n_preliminary_iterations : int, optional (default: 1)
+            Determines the number of iterations in the
+            preliminary phase of LPCMCI, corresponding to the 'k' in LPCMCI(k) in
+            [1].
+
+        max_cond_px : int, optional (default: 0)
+            Consider a pair of variables (X^i_{t-\tau}, X^j_t)
+            with \tau > 0. In Algorithm S2 in [1] (here this is
+            self._run_ancestral_removal_phase()), the algorithm does not test for
+            conditional independence given subsets of apds_t(X^i_{t-\tau}, X^j_t, C
+            (G)) of cardinality higher than max_cond_px. In Algorithm S3 in [1]
+            (here this is self._run_non_ancestral_removal_phase()), the algorithm
+            does not test for conditional independence given subsets of napds_t
+            (X^i_{t-\tau}, X^j_t, C(G)) of cardinality higher than max_cond_px.
+
+        max_p_global : int or np.inf, optional (default: np.inf)
+            Restricts all conditional independence tests to
+            conditioning sets with cardinality smaller than or equal to max_p_global
+
+        max_p_non_ancestral : int or np.inf, optional (default: np.inf)
+            Restricts all conditional independence tests in the
+            non-ancestral removal phase (here this is self._run_non_ancestral_removal_phase()) to
+            conditioning sets with cardinality smaller than or equal to max_p_non_ancestral
+
+        max_q_global : int or np.inf, optional (default: np.inf)
+            For each ordered pair (X^i_{t-\tau}, X^j_t) of adjacent
+            variables and for each cardinality of the conditioning sets test at
+            most max_q_global many conditioning sets (when summing over all tested
+            cardinalities more than max_q_global tests may be made)
+
+        max_pds_set : int or np.inf, optional (default: np.inf)
+            In Algorithm S3 (here this is
+            self._run_non_ancestral_removal_phase()), the algorithm tests for
+            conditional independence given subsets of the relevant napds_t sets. If
+            for a given link the set napds_t(X^j_t, X^i_{t-\tau}, C(G)) has more
+            than max_pds_set many elements (or, if the link is also tested in the
+            opposite direction, if napds_t(X^i_{t-\tau}, X^j_t, C(G)) has more than
+            max_pds_set elements), this link is not tested.
+
+        prelim_with_collider_rules : bool, optional (default: True)
+            If True: As in pseudocode If False: Line 22
+            of Algorithm S2 in [1] is replaced by line 18 of Algorithm S2 when
+            Algorithm S2 is called from the preliminary phase (not in the last
+            application of Algorithm S2 directly before Algorithm S3 is applied)
+
+        parents_of_lagged : bool, optional (default: True)
+            If True: As in pseudocode If False: The default
+            conditioning set is pa(X^j_t, C(G)) rather than pa({X^j_t, X^i_
+            {t-\tau}, C(G)) for tau > 0
+
+        prelim_only : bool, optional (default: False)
+            If True, stop after the preliminary phase. Can be used for
+            detailed performance analysis
+
+        break_once_separated : bool, optional (default: True)
+            If True: As in pseudocode If False: The break
+            commands are removed from Algorithms S2 and S3 in [1]
+
+        no_non_ancestral_phase : bool, optional (default: False)
+            If True, do not execute Algorithm S3. Can be
+            used for detailed performance analysis
+
+        use_a_pds_t_for_majority : bool, optional (default: True)
+            If True: As in pseudocode If False: The search
+            for separating sets instructed by the majority rule is made given
+            subsets of adj(X^j_t, C(G)) rather than subsets of apds_t(X^j_t, X^i_
+            {t-\tau}, C(G))
+
+        orient_contemp : {0, 1, 2}, optional (default: 1)
+            If orient_contemp == 1: As in pseudocode of Algorithm S2 in [1]
+            If orient_contemp == 2: Also orient contemporaneous links in line 18 of Algorithm S2
+            If orient_contemp == 0: Also do not orient contemporaneous links in line 22 of Algorithm S2
+
+        update_middle_marks : bool, optional (default: True)
+            If True: As in pseudocode of Algorithms S2 and S3 in [1]
+            If False: The MMR rule is not applied in the ancestral phase
+            (Algorithm S2). It is still applied at the start of the
+            non-ancestral phase (Algorithm S3). If max_cond_px > 0, the rule
+            is only applied there in either case.
+
+        prelim_rules : {0, 1}, optional (default: 1)
+            If prelim_rules == 1: As in pseudocode of Algorithm S2 in [1]
+            If prelim_rules == 0: Exclude rules R9^prime and R10^\prime from line 18 in Algorithm S2
+
+        fix_all_edges_before_final_orientation : bool, optional (default: True)
+            When one of max_p_global,
+            max_p_non_ancestral, max_q_global or max_pds_set is not np.inf, the
+            algorithm may terminate although not all middle marks are empty. All
+            orientation rules are nevertheless sound, since the rules always check
+            for the appropriate middle marks. If
+            fix_all_edges_before_final_orientation is True, all middle marks are
+            set to the empty middle mark by force, followed by another application
+            of the rules.
+
+        auto_first : bool, optional (default: True)
+            If True: As in pseudocode of Algorithms S2 and S3 in [1] If
+            False: Autodependency links are not prioritized even before
+            contemporaneous links
+
+        remember_only_parents : bool, optional (default: True)
+            If True: As in pseudocode of Algorithm 1
+            If False: If X^i_{t-\tau} has been marked as an ancestor of X^j_t at any point of a preliminary iteration but the link between
+            X^i_{t-\tau} and X^j_t was removed later, the link is nevertheless initialized with a tail at X^i_{t-\tau} in the re-initialization
+
+        no_apr : {0, 1, 2}, optional (default: 0)
+            If no_apr == 0: As in pseudocode of Algorithms S2 and S3 in [1]
+            If no_apr == 1: The APR is not applied by Algorithm S2, except in line 22 of its last call directly before the call of Algorithm S3
+            If no_apr == 2: The APR is never applied
+
+        Returns
+        -------
+        graph : array of shape (N, N, tau_max+1)
+            Resulting DPAG, representing the learned causal relationships.
+        val_matrix : array of shape (N, N, tau_max+1)
+            Estimated matrix of test statistic values regarding adjacencies.
+        p_matrix : array of shape [N, N, tau_max+1]
+            Estimated matrix of p-values regarding adjacencies.
+        """
 
         #######################################################################################################################
         #######################################################################################################################
@@ -228,7 +265,7 @@ class LPCMCI(PCMCIbase):
                 print("Starting preliminary phase {:2}".format(i + 1))
 
             # In the preliminary phases, auto-lag links are tested with first priority. Among the auto-lag links, different lags are
-            # not distinguished. All other links have lower priority, among which those which shorter lags have higher priority
+            # not distinguished. All other links have lower priority, among which those with shorter lags have higher priority
             self._run_ancestral_removal_phase(prelim = True)
 
             # Verbose output
@@ -265,7 +302,7 @@ class LPCMCI(PCMCIbase):
                 print("=======================================================")
                 print("Starting final ancestral phase")
 
-            # In the standard ancestral phase, links are prioritized in the same as in the preliminary phases
+            # In the standard ancestral phase, links are prioritized in the same way as in the preliminary phases
             self._run_ancestral_removal_phase()
 
             # Verbose output
@@ -286,7 +323,7 @@ class LPCMCI(PCMCIbase):
                 print("=======================================================")
                 print("Starting non-ancestral phase")
 
-            # In the non-ancestral phase, large lags are prioritized
+            # In the non-ancestral phase, links are prioritized in the same way as in the ancestral phases
             self._run_non_ancestral_removal_phase()
 
             # Verbose output
@@ -332,7 +369,7 @@ class LPCMCI(PCMCIbase):
         self.val_min_matrix = self._dict_to_matrix(self.pval_max_val, self.tau_max, self.N, default = 0)
         self.cardinality_matrix = self._dict_to_matrix(self.pval_max_card, self.tau_max, self.N, default = 0)
 
-        # Build and return the return dictionariy
+        # Build and return the return dictionary
         return_dict = {"graph": self.graph,
                        "p_matrix": self.pval_max_matrix,
                        "val_matrix": self.val_min_matrix}
@@ -349,7 +386,7 @@ class LPCMCI(PCMCIbase):
             """
 
         # Save the arguments passed to self.run_lpcmci()
-        self.link_assumptions = link_assumptions
+        self.link_assumptions = deepcopy(link_assumptions)
         self.tau_min = tau_min
         self.tau_max = tau_max
         self.pc_alpha = pc_alpha
@@ -374,11 +411,11 @@ class LPCMCI(PCMCIbase):
         self.no_apr = no_apr
 
         if isinstance(pc_alpha, (list, tuple, np.ndarray)):
-                raise ValueError("pc_alpha must be single float in LPCMCI.")
+                raise ValueError("pc_alpha must be a single float in LPCMCI.")
         if pc_alpha < 0. or pc_alpha > 1:
             raise ValueError("Choose 0 <= pc_alpha <= 1")
             
-        # Check that validity of tau_min and tau_max
+        # Check the validity of tau_min and tau_max
         self._check_tau_min_tau_max()
 
         # Check the validity of 'link_assumptions'
@@ -399,219 +436,6 @@ class LPCMCI(PCMCIbase):
 
         # Return
         return True
-
-    def _check_tau_min_tau_max(self):
-        """Check whether the choice of tau_min and tau_max is valid."""
-
-        if not 0 <= self.tau_min <= self.tau_max:
-            raise ValueError("tau_min = {}, ".format(self.tau_min) + \
-                             "tau_max = {}, ".format(self.tau_max) + \
-                             "but 0 <= tau_min <= tau_max required.")
-
-    def _check_link_assumptions(self):
-        """Check the validity of user-specified 'link_assumptions'.
-
-        The checks assert:
-        - Valid dictionary keys
-        - Valid edge types
-        - That no causal cycle is specified
-        - That no almost causal cycle is specified
-
-        The checks do not assert that maximality is not violated."""
-
-        # Ancestorship matrices
-        ancs_mat_contemp = np.zeros((self.N, self.N), dtype = "int32")
-        ancs_mat = np.zeros((self.N*(self.tau_max + 1),
-            self.N*(self.tau_max + 1)), dtype = "int32")
-
-        # Run through the outer dictionary
-        for j, links_j in self.link_assumptions.items():
-
-            # Check validity of keys of outer dictionary
-            if not 0 <= j <= self.N - 1:
-                raise ValueError("The argument 'link_assumption' must be a "\
-                    "dictionary whose keys are in {0, 1, ..., N-1}, where N "\
-                    "is the number of component time series. Here, "\
-                    f"N = {self.N}.")
-
-            # Run through the inner dictionary
-            for (i, lag_i), link_ij in links_j.items():
-
-                # Check validity of keys of inner dictionary
-                if i == j and lag_i == 0:
-                    raise ValueError(f"The dictionary 'link_assumptions[{j}] "\
-                        f"must not have the key ({j}, 0), because this refers "\
-                        "to a self-link.")
-
-                if (not (0 <= i <= self.N - 1)
-                    or not (-self.tau_max <= lag_i <= -self.tau_min)):
-                    raise ValueError("All values of 'link_assumptions' must "\
-                        "be dictionaries whose keys are of the form (i, "\
-                        "lag_i), where i in {0, 1, ..., N-1} with N the "\
-                        "number of component time series and lag_i in "\
-                        "{-tau_max, ..., -tau_min} with tau_max the maximum "\
-                        "considered time lag and tau_min the minimum assumed "\
-                        f"time lag. Here, N = {self.N} and tau_max = "\
-                        f"{self.tau_max} and tau_min = {self.tau_min}.")
-
-                # Check for validity of entries. At the same time mark the
-                # ancestorships in ancs_mat_contemp and ancs_mat
-
-                if link_ij == "":
-
-                    # Check for symmetry of lag zero links
-                    if lag_i == 0:
-
-                        if (self.link_assumptions.get(i) is None
-                            or self.link_assumptions[i].get((j, 0)) is None
-                            or self.link_assumptions[i][(j, 0)] != ""):
-                            raise ValueError("The lag zero links specified by "\
-                                "'link_assumptions' must be symmetric: Because"\
-                                f"'link_assumptions'[{j}][({i}, {0})] = '', "\
-                                " there must also be "\
-                                f"'link_assumptions'[{i}][({j}, {0})] = ''.")
-                    continue
-
-                if len(link_ij) != 3:
-                    if lag_i < 0:
-                        raise ValueError("Invalid link: "\
-                            f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                            f"{link_ij}. Allowed are: '-?>', '-->', '<?>', "\
-                            "'<->', 'o?>', 'o->'.")
-                    else:
-                        raise ValueError("Invalid link: "\
-                            f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                            f"{link_ij}. Allowed are: '-?>', '-->', '<?>', "\
-                            "'<->', 'o?>', 'o->', '<?-', '<--', '<?o', '<--', "\
-                            "'o-o', 'o?o'.")
-
-                if link_ij[0] == "-":
-
-                    if link_ij[2] != ">":
-                        raise ValueError("Invalid link: "\
-                            f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                            f"{link_ij}. The first character '-', which says "\
-                            f"that ({i}, {lag_i}) is an ancestor (cause) of "\
-                            f"({j}, 0). Hence, ({j}, 0) is a non-ancestor "\
-                            f"(non-cause) of ({i}, {lag_i}) and the third "\
-                            "character must be '>'.")
-
-                    # Mark the ancestorship
-                    if lag_i == 0:
-                        ancs_mat_contemp[i, j] = 1
-                    for Delta_t in range(0, self.tau_max + 1 - abs(lag_i)):
-                        ancs_mat[self.N*(abs(lag_i) + Delta_t) + i,
-                            self.N*Delta_t + j] = 1
-
-                elif link_ij[0] in ["<", "o"]:
-
-                    if lag_i < 0:
-
-                        if link_ij[2] != ">":
-                            raise ValueError("Invalid link: "\
-                                f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                                f"{link_ij}. Since {lag_i} < 0, ({j}, 0) "\
-                                f"cannot be an ancestor (cause) of "\
-                                f"({i}, {lag_i}). Hence, the third character "\
-                                f"must be '>'.")
-
-                    else:
-
-                        if link_ij[2] not in ["-", ">", "o"]:
-                            raise ValueError("Invalid link: "\
-                                f"'link_assumptions'[{j}][({i}, {0})] = "\
-                                f"{link_ij}. The third character must be one "\
-                                "of the following: 1) '-', which says that "\
-                                f"({j}, 0) is an ancestor (cause) of "\
-                                f"({i}, {0}). 2) '>', which says that "\
-                                f"({j}, 0) is a non-ancestor (non-cause) of "\
-                                f"({i}, {0}). 3) 'o', which says that it is "\
-                                f"unknown whether or not ({j}, {0}) is an "\
-                                f"ancestor (cause) of ({i}, {0}).")
-
-                        if link_ij[2] == "-":
-
-                            if link_ij[0] != "<":
-                                raise ValueError("Invalid link: "\
-                                    f"'link_assumptions'[{j}][({i}, {0})] = "\
-                                    f"{link_ij}. The third character is '-', "\
-                                    f"which says that ({j}, {0}) is an "\
-                                    f"ancestor (cause) of ({i}, 0). Hence, "\
-                                    f"({i}, 0) is a non-ancestor (non-cause) "\
-                                    f"of ({j}, {0}) and the first character "\
-                                    "must be '<'.")
-
-                            # Mark the ancestorship
-                            ancs_mat_contemp[j, i] = 1
-                            for Delta_t in range(0, self.tau_max + 1):
-                                ancs_mat[self.N*Delta_t + j,
-                                    self.N*Delta_t + i] = 1
-
-                else:
-                    raise ValueError(f"Invalid link: "\
-                        f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                        f"{link_ij}. The first character must be one of the "\
-                        f"following: 1) '-', which says that ({i}, {lag_i}) "\
-                        f"is an ancestor (cause) of ({j}, 0). 2) '<', which "\
-                        f"says that ({i}, {lag_i}) is a non-ancestor "\
-                        f"(non-cause) of ({j}, 0). 3) 'o', which says that it"\
-                        f"is unknown whether or not ({i}, {lag_i}) is an "\
-                        f"ancestor (cause) of ({j}, {0}).")
-
-                if link_ij[1] not in ["-", "?"]:
-                    raise ValueError("Invalid link: "\
-                        f"'link_assumptions'[{j}][({i}, {lag_i})] = "\
-                        f"{link_ij}. The second character must be one of the "\
-                        "following: 1) '-', which says that the link "\
-                        f"({i}, {lag_i}) {link_ij} ({j}, 0) is definitely "\
-                        "part of the graph. 2) '?', which says that link "\
-                        "might be but does not need to be part of the graph.")
-
-                # Check for symmetry of lag zero links
-                if lag_i == 0:
-
-                    if (self.link_assumptions.get(i) is None
-                        or self.link_assumptions[i].get((j, 0)) is None
-                        or self.link_assumptions[i][(j, 0)] != self._reverse_link(link_ij)):
-                        raise ValueError(f"The lag zero links specified by "\
-                            "'link_assumptions' must be symmetric: Because "\
-                            f"'link_assumptions'[{j}][({i}, {0})] = "\
-                            f"'{link_ij}' there must also be "\
-                            f"'link_assumptions'[{i}][({j}, {0})] = "\
-                            f"'{self._reverse_link(link_ij)}'.")
-
-        # Check for contemporaneous cycles
-        ancs_mat_contemp_to_N = np.linalg.matrix_power(ancs_mat_contemp, self.N)
-        if np.sum(ancs_mat_contemp_to_N) != 0:
-            raise ValueError("According to 'link_assumptions', there is a "\
-                "contemporaneous causal cycle. Causal cycles are not allowed.")
-
-        # Check for almost directed cycles
-        ancs_mat_summed = np.linalg.inv(np.eye(ancs_mat.shape[0], dtype = "int32") - ancs_mat)
-        for j, links_j in self.link_assumptions.items():
-            for (i, lag_i), link_ij in links_j.items():
-                if (link_ij != ""
-                    and link_ij[0] == "<"
-                    and ancs_mat_summed[self.N*abs(lag_i) + i, j] != 0):
-                    raise ValueError(f"Inconsistency in 'link_assumptions': "\
-                        f"Since 'link_assumptions'[{j}][({i}, {lag_i})] "\
-                        f"= {link_ij}, variable ({i}, {lag_i}) is a "\
-                        f"non-ancestor (non-cause) of ({j}, 0). At the same "\
-                        "time, however, 'link_assumptions' specifies a "\
-                        f"directed path (causal path) from ({i}, {lag_i}) to "\
-                        f"({j}, 0).")
-
-        # Replace absent entries by ''
-        for j in range(self.N):
-            if self.link_assumptions.get(j) is None:
-                self.link_assumptions[j] = {(i, -tau_i): ""
-                    for (i, tau_i) in product(range(self.N), range(self.tau_min, self.tau_max+1))
-                    if (tau_i > 0 or i != j)}
-            else:
-                for (i, tau_i) in product(range(self.N), range(self.tau_min, self.tau_max+1)):
-                    if (tau_i > 0 or i != j):
-                        if self.link_assumptions[j].get((i, -tau_i)) is None:
-                            self.link_assumptions[j][(i, -tau_i)] = ""
 
     def _initialize_run_memory(self):
         """Function for initializing various memory variables for storing the current graph, sepsets etc."""
@@ -649,14 +473,14 @@ class LPCMCI(PCMCIbase):
         self._na_pds_t = {(j, -tau_j): {} for j in range(self.N) for tau_j in range(self.tau_max + 1)}
 
         # Initialize a variable for remembering the maximal cardinality among all calculated na-pds-sets, as well as the
-        # maximial cardinality of any search set in the non-ancestral phase
+        # maximal cardinality of any search set in the non-ancestral phase
         self.max_na_search_set_found = -1
         self.max_na_pds_set_found = -1
 
         # Apply the restriction imposed by tau_min
         self._apply_tau_min_restriction()
 
-        # Apply the background knowledge given by background_knowledge
+        # Apply the background knowledge given by link_assumptions
         if self.link_assumptions is not None:
             self._apply_link_assumptions()
 
@@ -682,7 +506,7 @@ class LPCMCI(PCMCIbase):
         """Apply the background knowledge specified by 'link_assumptions':
         - Write the specified edge types to self.graph_dict
         - Set the corresponding entries in self.pval_max to np.inf, in self.pval_max_val to -np.inf, and in
-        - to self.pval_max_card to np.inf
+        self.pval_max_card to np.inf
         """
 
         for j, links_j in self.link_assumptions.items():
@@ -695,7 +519,7 @@ class LPCMCI(PCMCIbase):
                     self.graph_dict[j][(i, lag_i)] = link
 
                 # If background knowledge amounts to absence of link, set the corresponding entries in
-                # self.pval_max to 2, in self.pval_max_val to -np.inf, and in self.pval_max_card to None to np.inf
+                # self.pval_max to np.inf, in self.pval_max_val to -np.inf, and in self.pval_max_card to np.inf
                 if link == "" and (lag_i < 0 or i < j):
                     self.pval_max[j][(i, lag_i)] = np.inf
                     self.pval_max_val[j][(i, lag_i)] = -np.inf
@@ -725,7 +549,7 @@ class LPCMCI(PCMCIbase):
                     print("\nStarting test phase\n")
                 print("p = {}".format(p_pc))
 
-            # Variables to memorize the occurence and absence of certain events in the below edge removal phase
+            # Variables to memorize the occurrence and absence of certain events in the below edge removal phase
             has_converged = True
             any_removal = False
 
@@ -747,7 +571,7 @@ class LPCMCI(PCMCIbase):
                 # Memory variables for storing edges that are marked for removal
                 to_remove = {j: {} for j in range(self.N)}
 
-                # Iterate through all edges specified by links. Note that since the variables paris are ordered, (A, B) and (B, A)
+                # Iterate through all edges specified by links. Note that since the variable pairs are ordered, (A, B) and (B, A)
                 # are seen as different pairs.
                 for pair in links:
 
@@ -789,7 +613,7 @@ class LPCMCI(PCMCIbase):
                     ### Determine  which tests the link will be  subjected to  ###########################################
 
                     # Depending on the middle mark on the link between X and Y as well as on some global options, we may not need
-                    # to search for separating set among the potential parents of Y and/or X.
+                    # to search for a separating set among the potential parents of Y and/or X.
                     test_Y = True if link[1] not in ["R", "!"] else False
                     test_X = True if (link[1] not in ["L", "!"] and (X[1] == 0 or (self.max_cond_px > 0 and self.max_cond_px >= p_pc))) else False
                     
@@ -805,7 +629,6 @@ class LPCMCI(PCMCIbase):
                     ######################################################################################################
                     ### Middle mark updates ##############################################################################
 
-                    any_middle_mark_update = False
 
                     # Note: Updating the middle marks here, within the for-loop, does not spoil order independence. In fact, this
                     # update does not influence the flow of the for-loop at all
@@ -816,8 +639,8 @@ class LPCMCI(PCMCIbase):
                             # with 'R'
                             self._apply_middle_mark(X, Y, "R")
                         else:
-                            # Since S_search_YX exists and has hat least p_pc elements, the link between X and Y will be subjected to
-                            # conditional independenc tests. Therefore, the algorithm has not converged yet.
+                            # Since S_search_YX exists and has at least p_pc elements, the link between X and Y will be subjected to
+                            # conditional independence tests. Therefore, the algorithm has not converged yet.
                             has_converged = False
 
                     if test_X:
@@ -827,8 +650,8 @@ class LPCMCI(PCMCIbase):
                             # with 'L'
                             self._apply_middle_mark(X, Y, "L")
                         else:
-                            # Since S_search_YX exists and has hat least p_pc elements, the link between X and Y will be subjected to
-                            # conditional independenc tests. Therefore, the algorithm has not converged yet.
+                            # Since S_search_XY exists and has at least p_pc elements, the link between X and Y will be subjected to
+                            # conditional independence tests. Therefore, the algorithm has not converged yet.
                             has_converged = False
 
                     ######################################################################################################
@@ -839,7 +662,7 @@ class LPCMCI(PCMCIbase):
                     # If option self.break_once_separated is True, the below for-loops will be broken immediately once a separating set
                     # has been found. In conjunction with the modified majority rule employed for orienting links, order independence
                     # (with respect to the index 'i' on X^i_t) then requires that the tested conditioning sets are ordered in an order
-                    # independent way. Here, the minimal effect size of previous conditional independence tests serve as an order
+                    # independent way. Here, the minimal effect size of previous conditional independence tests serves as an order
                     # independent order criterion.
                     if self.break_once_separated or not np.isinf(self.max_q_global):
                         if test_Y:
@@ -950,7 +773,7 @@ class LPCMCI(PCMCIbase):
             ### Orientations and next step ###############################################################################
 
             if any_removal:
-                # At least one edge was removed or at least one middle mark has been updated. Therefore: i) apply the restricted set of
+                # At least one edge was removed. Therefore: i) apply the restricted set of
                 # orientation rules, ii) restart the while loop at p_pc = 0, unless all edges have converged, then break the while loop
 
                 only_lagged = False if self.orient_contemp == 2 else True
@@ -989,7 +812,7 @@ class LPCMCI(PCMCIbase):
                 if self._is_smaller(Y, X):
                     continue
 
-                # Consider only those links that are still part G
+                # Consider only those links that are still part of G
                 link = self._get_link((i, lag_i), (j, 0))
                 if len(link) > 0:
 
@@ -1037,8 +860,8 @@ class LPCMCI(PCMCIbase):
         # Update of middle marks
         self._update_middle_marks()
 
-        # This function initializeds self._graph_full_dict, a nested dictionary representing the graph including links that are
-        # forward in time. This will make the calculcation of na-pds-t sets easier.
+        # This function initializes self._graph_full_dict, a nested dictionary representing the graph including links that are
+        # forward in time. This will make the calculation of na-pds-t sets easier.
         self._initialize_full_graph()
 
         # Iterate until convergence. Here, p_pc is the cardinality of the non-default part of the conditioning sets. The full
@@ -1059,7 +882,7 @@ class LPCMCI(PCMCIbase):
                     print("\nStarting test phase\n")
                 print("p = {}".format(p_pc))
 
-            # Variables to memorize the occurence and absence of certain events in the below edge removal phase
+            # Variables to memorize the occurrence and absence of certain events in the below edge removal phase
             has_converged = True
             any_removal = False
 
@@ -1081,7 +904,7 @@ class LPCMCI(PCMCIbase):
                 # Memory variables for storing edges that are marked for removal
                 to_remove = {j: {} for j in range(self.N)}
 
-                # Iterate through all edges specified by links. Note that since the variables paris are ordered, (A, B) and (B, A) are
+                # Iterate through all edges specified by links. Note that since the variable pairs are ordered, (A, B) and (B, A) are
                 # seen as different pairs.
                 for pair in links:
 
@@ -1120,8 +943,8 @@ class LPCMCI(PCMCIbase):
                     ######################################################################################################
                     ### Determine which tests the link will be subjected to  #############################################
 
-                    # The algorithm always searches for separating sets in na-pds-t(Y, X). Depending on whether the X and Y are
-                    # contemporaneous on some global options, the algorithm may also search for separating sets in na-pds-t(X, Y)
+                    # The algorithm always searches for separating sets in na-pds-t(Y, X). Depending on whether X and Y are
+                    # contemporaneous and on some global options, the algorithm may also search for separating sets in na-pds-t(X, Y)
                     test_X = True if (X[1] == 0 or (self.max_cond_px > 0 and self.max_cond_px >= p_pc)) else False
                     
                     ######################################################################################################
@@ -1166,7 +989,7 @@ class LPCMCI(PCMCIbase):
                     # If option self.break_once_separated is True, the below for-loops will be broken immediately once a separating set
                     # has been found. In conjunction with the modified majority rule employed for orienting links, order independence
                     # (with respect to the index 'i' on X^i_t) then requires that the tested conditioning sets are ordered in an order
-                    # independent way. Here, the minimal effect size of previous conditional independence tests serve as an order
+                    # independent way. Here, the minimal effect size of previous conditional independence tests serves as an order
                     # independent order criterion.
                     if self.break_once_separated or not np.isinf(self.max_q_global):
                         S_search_YX = self._sort_search_set(S_search_YX, Y)
@@ -1256,7 +1079,7 @@ class LPCMCI(PCMCIbase):
             
                                 # Verbose output
                                 if self.verbosity >= 1:
-                                    print("({},{:2}) {:11} {} given {} union {}".format(X[0], X[1], "independent", Y, S_pc, S_default_YX))
+                                    print("({},{:2}) {:11} {} given {} union {}".format(X[0], X[1], "independent", Y, S_pc, S_default_XY))
 
                                 if self.break_once_separated:
                                     break
@@ -1294,7 +1117,7 @@ class LPCMCI(PCMCIbase):
             ### Orientations and next step ###############################################################################
 
             if any_removal:
-                # At least one edge was removed or at least one middle mark has been updated. Therefore: i) apply the full set of
+                # At least one edge was removed. Therefore: i) apply the full set of
                 # orientation rules, ii) restart the while loop at p_pc = 0, unless all edges have converged, then break the while loop
 
                 any_update = self._run_orientation_phase(rule_list = self._rules_all, only_lagged = False)
@@ -1342,8 +1165,8 @@ class LPCMCI(PCMCIbase):
         idx = 0
         while idx <= len(rule_list) - 1:
 
-            # Some rule require self._graph_full_dict. Therefore, it is initialized once the while loop (re)-starts at the first
-            # prioprity level
+            # Some rules require self._graph_full_dict. Therefore, it is initialized once the while loop (re)-starts at the first
+            # priority level
             if idx == 0:
                 self._initialize_full_graph()
 
@@ -1398,7 +1221,7 @@ class LPCMCI(PCMCIbase):
                     links_to_remove.add((i, j, lag_i))
                     continue
 
-                # Assert that no preceeding variable is marked as an ancestor of later variable
+                # Assert that no later variable is marked as an ancestor of a preceding variable
                 assert not (lag_i > 0 and new_link[2] == "-")
 
                 # Is the link marked for fixation?
@@ -1477,7 +1300,6 @@ class LPCMCI(PCMCIbase):
                     # For all separating sets of minimal cardinality, find weakly minimal separating subsets
                     self._delete_sepsets(X, Y)
                     self._make_sepset_weakly_minimal(X, Y, old_sepsets_smallest, ancs_XY)
-                    new_sepsets = self._get_sepsets(X, Y)
 
                 # end for (i, j, lag_i) in links_to_remove
             # end  if len(links_to_remove) > 0
@@ -1495,7 +1317,7 @@ class LPCMCI(PCMCIbase):
         if self.verbosity >= 1:
             print("\nOrientation phase complete")
 
-        # No return value
+        # Return whether any update to G was made
         return restarted_once
 
     ########################################################################################################################
@@ -1608,7 +1430,7 @@ class LPCMCI(PCMCIbase):
                         print("{:10} ({}, {:2}) marked as anc of {} but saved as ambiguous".format("Conflict:", i, lag_i, (j, 0)))
 
                 elif lag_i == 0 and (j, 0) in self.ambiguous_ancestorships[i]:
-                    # There is a conflict, since X and Y are contemporaneous and it is already marked ambiguous as whether Y is an
+                    # There is a conflict, since X and Y are contemporaneous and it is already marked as ambiguous whether Y is an
                     # ancestor of X
                     # Note: This is required here, because X being an ancestor of Y implies that Y is not an ancestor of X. This
                     # ambiguity cannot exist when X is before Y
@@ -1660,7 +1482,7 @@ class LPCMCI(PCMCIbase):
                 if lag_i == 0:
 
                     if self.verbosity >= 1 and (j, 0) in self.def_ancs[i]:
-                        print("{:10} Removing {} as anc of {}".format("Update:", i, lag_i, (j, 0)))
+                        print("{:10} Removing {} as anc of {}".format("Update:", (j, 0), (i, 0)))
 
                     self.def_ancs[i].discard((j, 0))
                     # Do we also need the following?
@@ -1756,7 +1578,7 @@ class LPCMCI(PCMCIbase):
         if memo is not None:
             return memo
 
-        # Else, re-compute na_pds_t(A, B) it according to the current graph and cache it.
+        # Else, re-compute na_pds_t(A, B) according to the current graph and cache it.
 
         # Re-compute na_pds_t_1(A, B) according to the current graph
         na_pds_t_1 = {(var, lag + lag_A)
@@ -1818,7 +1640,7 @@ class LPCMCI(PCMCIbase):
 
         # end for ((var, lag), link) in self.graph_full_dict[var_A].items()
 
-        # Breath first search to find (a superset of) na_pds_t_2(A, B)
+        # Breadth first search to find (a superset of) na_pds_t_2(A, B)
 
         visited = set()
         start_from = {(C1, A) for C1 in C1_list}
@@ -1826,7 +1648,6 @@ class LPCMCI(PCMCIbase):
         while start_from:
 
             new_start_from = set()
-            new_do_not_visit = set()
 
             for (current_node, previous_node) in start_from:
 
@@ -1875,8 +1696,8 @@ class LPCMCI(PCMCIbase):
 
     def _make_sepset_weakly_minimal(self, X, Y, Z_list, ancs):
         """
-        X and Y are conditionally independent given Z in Z_list However, it is not yet clear whether any of these Z are minimal
-        separating set.
+        X and Y are conditionally independent given Z in Z_list. However, it is not yet clear whether any of these Z are minimal
+        separating sets.
 
         This function finds weakly minimal separating subsets in an order independent way and writes them to the self.sepsets
         dictionary. Only certainly weakly minimal separating subsets are retained.
@@ -1941,16 +1762,12 @@ class LPCMCI(PCMCIbase):
             # If we did not yet find a weakly minimal separating set
             if not any_weakly_minimal:
 
-                # Sort all separating sets in new_sepets by their test statistic, then append those separating sets with maximal statistic
+                # Sort all separating sets in new_sepsets by their test statistic, then append those separating sets with maximal statistic
                 # to sepsets_next_call. This i) guarantees order independence while ii) continuing to test as few as possible separating sets
-                new_sepsets = [node for _, node in sorted(zip(val_values, new_sepsets), reverse = True)]
-
-                i = -1
-                while i <= len(val_values) - 2 and val_values[i + 1] == val_values[0]:
-                    sepsets_next_call.add(new_sepsets[i])
-                    i = i + 1
-
-                assert i >= 0
+                max_val = max(val_values)
+                for val_k, sepset_k in zip(val_values, new_sepsets):
+                    if val_k == max_val:
+                        sepsets_next_call.add(sepset_k)
 
         # If we did not yet find a weakly minimal separating set, make a recursive call
         if not any_weakly_minimal:
@@ -2086,7 +1903,7 @@ class LPCMCI(PCMCIbase):
 
         if link_AB == "" or link_CB == "" or link_AB[1] != "-" or link_CB[1] != "-":
 
-            # Vote is based on those sets that where found already
+            # Vote is based on those sets that were found already
             all_sepsets = {Z for (Z, _) in self._get_sepsets(A, C)}
 
             # Count number of sepsets and number of sepsets that contain B
@@ -2206,7 +2023,8 @@ class LPCMCI(PCMCIbase):
 
 
     def _get_parents(self, A, B):
-        """Return all known parents of all nodes in node_list"""
+        """Return all known parents of A and B (if self.parents_of_lagged is False and A and B are not contemporaneous, only
+        those of the later of the two)"""
 
         if self.parents_of_lagged or A[1] == B[1]:
 
@@ -2299,22 +2117,10 @@ class LPCMCI(PCMCIbase):
 
                         self._write_link(Y, X, new_link, verbosity = self.verbosity)
     
-    def _is_smaller(self, X, Y):
-        """
-        A node X is said to be smaller than node Y if
-        i)  X is before Y or
-        ii) X and Y are contemporaneous and the variable index of X is smaller than that of Y.
-
-        Return True if X is smaller than Y, else return False
-        """
-
-        return (X[1] < Y [1]) or (X[1] == Y[1] and X[0] < Y[0])           
-
-
     def _get_a_pds_t(self, A, B):
         """Return the set a_pds_t(A, B)"""
 
-        # Unpack A and assert that A is at lag 0
+        # Unpack A
         var_A, lag_A = A
 
         # Compute a_pds_t(A, B) according to the current graph
@@ -2361,23 +2167,12 @@ class LPCMCI(PCMCIbase):
         for A in node_list:
             # Unpack the node
             (var_A, lag_A) = A
-            # Add the ancestors of node to out
+            # Add the non-ancestors of node to out
             out = out.union({(var, lag + lag_A) for (var, lag) in self.def_non_ancs[var_A] if lag + lag_A >= - self.tau_max})
 
         # Return
         return out
 
-
-    def _fix_all_edges(self):
-        """Remove all non-trivial orientations"""
-
-        for j in range(self.N):
-            for (i, lag_i) in self.graph_dict[j].keys():
-
-                link = self._get_link((i, lag_i), (j, 0))
-                if len(link) > 0:
-                    new_link = link[0] + "-" + link[2]
-                    self.graph_dict[j][(i, lag_i)] = new_link
 
     ########################################################################################################################
     ########################################################################################################################
@@ -2633,13 +2428,13 @@ class LPCMCI(PCMCIbase):
                     out.append((pair_key, new_link))
                     break
 
-                # If the link from A to B_1 is not in B_1, we need to check whether B_1 is in SepSet(A, X) where X is the node on upd_path next
+                # If the link from A to B_1 is not into B_1, we need to check whether B_1 is in SepSet(A, X) where X is the node on upd_path next
                 # to B_1
                 if not self._B_in_SepSet_AC(A, B_1, upd_path[1]):
                     # Continue with the next upd_path
                     continue
 
-                # Now check whether rule iv) for all triples on upd_path
+                # Now check whether rule iv) holds for all triples on upd_path
                 path_qualifies = True
                 for i in range(len(upd_path) - 2):
                     # We consider the unshielded triples upd_path[i] - upd_path[i+1] - upd_path[i+2]
@@ -2650,9 +2445,9 @@ class LPCMCI(PCMCIbase):
                         # The path qualifies, break the inner for loop
                         break
 
-                    # If not, then we need to continue with checking whether upd_path[i+1] in SepSet(upd_path[i+1], upd_path[i+2])
+                    # If not, then we need to continue with checking whether upd_path[i+1] is in SepSet(upd_path[i], upd_path[i+2])
                     if not self._B_in_SepSet_AC(upd_path[i], upd_path[i+1], upd_path[i+2]):
-                        # The path does not qualifying, break the inner for loop
+                        # The path does not qualify, break the inner for loop
                         path_qualifies = False
                         break
 
@@ -2701,10 +2496,10 @@ class LPCMCI(PCMCIbase):
                 for upd_path in self._get_potentially_directed_uncovered_paths(A, P_C, ['-*>', 'o*>', 'o*o']):
 
                     # Run through all of these paths and check i) whether the second to last element is not adjacent to C (this requires it to
-                    # have a least three nodes, because else the second to last element would be A) and ii) whether the left edge of any 3-node
-                    # sub-path is into the middle nor or, if not, whether the middle node is in the separating set of the two end-point nodes
-                    # (of the 3-node) sub-path and iii) whether C is not element of the path. If path meets these conditions, add its second node
-                    # (the adjacent to A) to the set second_nodes
+                    # have at least three nodes, because else the second to last element would be A) and ii) whether the left edge of any 3-node
+                    # sub-path is into the middle node or, if not, whether the middle node is in the separating set of the two end-point nodes
+                    # (of the 3-node) sub-path and iii) whether C is not an element of the path. If the path meets these conditions, add its second node
+                    # (the one adjacent to A) to the set second_nodes
 
                     if len(upd_path) < 3 or C in upd_path or self._get_link(upd_path[-2], C) != "":
                         continue
@@ -2721,13 +2516,13 @@ class LPCMCI(PCMCIbase):
                             # The path qualifies, break the inner for loop
                             break
 
-                        # If not, then we need to continue with checking whether upd_path[i+1] in SepSet(upd_path[i+1], upd_path[i+2])
+                        # If not, then we need to continue with checking whether upd_path[i+1] is in SepSet(upd_path[i], upd_path[i+2])
                         if not self._B_in_SepSet_AC(upd_path[i], upd_path[i+1], upd_path[i+2]):
                             # The path does not qualify, break the inner for loop
                             path_qualifies = False
                             break
 
-                    # The path qualifies, add upd_path[i] to second_nodes and continue with the next upd_path
+                    # The path qualifies, add it to relevant_paths and continue with the next upd_path
                     if path_qualifies:
                         relevant_paths.append(upd_path)
 
@@ -2780,6 +2575,12 @@ class LPCMCI(PCMCIbase):
             # Remark: The non weakly minimal separating sets may be larger, that's why we disfavor them
             sepsets = self._get_sepsets(A, C)
             sepsets = {Z for (Z, status) in sepsets if status == "wm"}
+
+            # A pair that is non-adjacent because of 'link_assumptions' or 'tau_min' is never tested and has no separating set.
+            # The tests of this rule, which justify the orientation while the links to B are not yet confirmed, can then not be
+            # made. Such a triple is left to rules ER-00-c and ER-00-d, which apply once its links are confirmed
+            if len(sepsets) == 0:
+                continue
 
             ###################################################################################
             ### Part 1) of the rule ###########################################################
@@ -2870,7 +2671,7 @@ class LPCMCI(PCMCIbase):
                     # Construct the conditioning set to test
                     Z_test = Z.union(Z_add).difference({C, B})
                     Z_test = {(var, lag - delta_lag) for (var, lag) in Z_test if lag - delta_lag <= 0 and lag - delta_lag >= -self.tau_max}
-                    Z_add2 = {(var, lag - delta_lag) for (var, lag) in Z_add.difference({A, B}) if lag - delta_lag <= 0 and lag - delta_lag >= -self.tau_max}
+                    Z_add2 = {(var, lag - delta_lag) for (var, lag) in Z_add.difference({C, B}) if lag - delta_lag <= 0 and lag - delta_lag >= -self.tau_max}
 
                     # Test conditional independence of X and Y given Z
                     # val, pval = self.cond_ind_test.run_test(X = [X], Y = [Y], Z = list(Z_test), tau_max = self.tau_max)
@@ -2950,6 +2751,12 @@ class LPCMCI(PCMCIbase):
             # Remark: The non weakly minimal separating sets may be larger, that's why we disfavor them
             sepsets = self._get_sepsets(A, C)
             sepsets = {Z for (Z, status) in sepsets if status == "wm"}
+
+            # A pair that is non-adjacent because of 'link_assumptions' or 'tau_min' is never tested and has no separating set.
+            # The tests of this rule, which justify the orientation while the links to B are not yet confirmed, can then not be
+            # made. Such a triple is left to rules ER-00-c and ER-00-d, which apply once its links are confirmed
+            if len(sepsets) == 0:
+                continue
 
             ###################################################################################
             ### Part 1) of the rule ###########################################################
@@ -3091,7 +2898,7 @@ class LPCMCI(PCMCIbase):
                     new_link_CB = link_CB[0] + link_CB[1] + ">"
                     out.append(self._get_pair_key_and_new_link(C, B, new_link_CB))
 
-                # If needed, also fromA to B
+                # If needed, also from A to B
                 link_AB = self._get_link(A, B)
                 if (not only_lagged or A[1] != B[1]) and link_AB[2] == "o":
                     new_link_AB = link_AB[0] + link_AB[1] + ">"
@@ -3105,45 +2912,6 @@ class LPCMCI(PCMCIbase):
     ########################################################################################################################
     ########################################################################################################################
     ########################################################################################################################
-
-    def _print_graph_dict(self):
-        """Print all links in graph_dict"""
-
-        for j in range(self.N):
-            for ((i, lag_i), link) in self.graph_dict[j].items():
-                if len(link) > 0 and (lag_i < 0 or i < j):
-                    print("({},{:2}) {} {}".format(i, lag_i, link, (j, 0)))
-
-
-    def _get_link(self, A, B):
-        """Get the current link from node A to B"""
-
-        (var_A, lag_A) = A
-        (var_B, lag_B) = B
-
-        if abs(lag_A - lag_B) > self.tau_max:
-            return ""
-        elif lag_A <= lag_B:
-            return self.graph_dict[var_B][(var_A, lag_A - lag_B)]
-        else:
-            return self._reverse_link(self.graph_dict[var_A][(var_B, lag_B - lag_A)])
-
-
-    def _get_non_future_adj(self, node_list):
-        """Return all non-future adjacencies of all nodes in node_list"""
-
-        # Build the output starting from an empty set
-        out = set()
-
-        # For each node W in node_list ...
-        for A in node_list:
-            # Unpack A
-            (var_A, lag_A) = A
-            # Add all (current) non-future adjacencies of A to the set out
-            out = out.union({(var, lag + lag_A) for ((var, lag), link) in self.graph_dict[var_A].items() if len(link) > 0 and lag + lag_A >= -self.tau_max})
-
-        # Return the desired set
-        return out
 
     def _update_pval_val_card_dicts(self, X, Y, pval, val, card):
         """If 'pval' is larger than the current maximal p-value across all previous independence tests for X and Y (stored in self.pval_max)
@@ -3160,358 +2928,9 @@ class LPCMCI(PCMCIbase):
                 self.pval_max_val[X[0]][Y] = val
                 self.pval_max_card[X[0]][Y] = card
 
-    def _save_sepset(self, X, Y, Z):
-        """Save Z as separating sets of X and Y. Y is assumed to be at lag 0"""
-
-        # Unpack X and Y
-        (i, lag_i) = X
-        (j, lag_j) = Y
-
-        assert lag_j == 0
-
-        # Save the sepset
-        if lag_i < 0 or i < j:
-            self.sepsets[j][X].add(Z)
-        else:
-            self.sepsets[i][Y].add(Z)
-
-    def _reverse_link(self, link):
-        """Reverse a given link, taking care to replace > with < and vice versa"""
-
-        if link == "":
-            return ""
-
-        if link[2] == ">":
-            left_mark = "<"
-        else:
-            left_mark = link[2]
-
-        if link[0] == "<":
-            right_mark = ">"
-        else:
-            right_mark = link[0]
-
-        return left_mark + link[1] + right_mark
-
-
-    def _write_link(self, A, B, new_link, verbosity = 0):
-        """Write the information that the link from node A to node B takes the form of new_link into self.graph_dict. Neither is it assumed
-        that at least of the nodes is at lag 0, nor must A be before B. If A and B are contemporaneous, also the link from B to A is written
-        as the reverse of new_link"""
-
-        # Unpack A and B
-        (var_A, lag_A) = A
-        (var_B, lag_B) = B
-
-        # Write the link from A to B
-        if lag_A < lag_B:
-
-            if verbosity >= 1:
-                print("{:10} ({},{:2}) {:3} ({},{:2}) ==> ({},{:2}) {:3} ({},{:2}) ".format("Writing:", var_A, lag_A - lag_B, self.graph_dict[var_B][(var_A, lag_A - lag_B)], var_B, 0, var_A, lag_A - lag_B, new_link, var_B, 0))
-                #print("Replacing {:3} from ({},{:2}) to {} with {:3}".format(self.graph_dict[var_B][(var_A, lag_A - lag_B)], var_A, lag_A - lag_B, (var_B, 0), new_link))
-
-            self.graph_dict[var_B][(var_A, lag_A - lag_B)] = new_link
-
-
-        elif lag_A == lag_B:
-
-            if verbosity >= 1:
-                print("{:10} ({},{:2}) {:3} ({},{:2}) ==> ({},{:2}) {:3} ({},{:2}) ".format("Writing:", var_A, lag_A - lag_B, self.graph_dict[var_B][(var_A, 0)], var_B, 0, var_A, 0, new_link, var_B, 0))
-                #print("Replacing {:3} from ({},{:2}) to {} with {:3}".format(self.graph_dict[var_B][(var_A, 0)], var_A, 0, (var_B, 0), new_link))
-                print("{:10} ({},{:2}) {:3} ({},{:2}) ==> ({},{:2}) {:3} ({},{:2}) ".format("Writing:", var_B, 0, self.graph_dict[var_A][(var_B, 0)], var_A, 0, var_B, 0, self._reverse_link(new_link), var_A, 0))
-                #print("Replacing {:3} from ({},{:2}) to {} with {:3}".format(self.graph_dict[var_A][(var_B, 0)], var_B, 0, (var_A, 0), self._reverse_link(new_link)))
-
-            self.graph_dict[var_B][(var_A, 0)] = new_link
-            self.graph_dict[var_A][(var_B, 0)] = self._reverse_link(new_link)
-
-        else:
-
-            if verbosity >= 1:
-                print("{:10} ({},{:2}) {:3} ({},{:2}) ==> ({},{:2}) {:3} ({},{:2}) ".format("Writing:", var_B, lag_B - lag_A, self.graph_dict[var_A][(var_B, lag_B - lag_A)], var_A, 0, var_B, lag_B - lag_A, self._reverse_link(new_link), var_A, 0))
-                #print("Replacing {:3} from ({},{:2}) to {} with {:3}".format(self.graph_dict[var_A][(var_B, lag_B - lag_A)], var_B, lag_B - lag_A, (var_A, 0), self._reverse_link(new_link)))
-
-            self.graph_dict[var_A][(var_B, lag_B - lag_A)] = self._reverse_link(new_link)
-
-
-    def _get_sepsets(self, A, B):
-        """For two non-adjacent nodes, get the their separating stored in self.sepsets."""
-
-        (var_A, lag_A) = A
-        (var_B, lag_B) = B
-
-        def _shift(Z, lag_B):
-            return frozenset([(var, lag + lag_B) for (var, lag) in Z])
-
-        if lag_A < lag_B:
-            out = {(_shift(Z, lag_B), status) for (Z, status) in self.sepsets[var_B][(var_A, lag_A - lag_B)]}
-        elif lag_A > lag_B:
-            out = {(_shift(Z, lag_A), status) for (Z, status) in self.sepsets[var_A][(var_B, lag_B - lag_A)]}
-        else:
-            out = {(_shift(Z, lag_A), status) for (Z, status) in self.sepsets[max(var_A, var_B)][(min(var_A, var_B), 0)]}
-
-        return out
-
-
-    def _initialize_full_graph(self):
-        """
-        The function _get_na_pds_t() needs to know the future adjacencies of a given node, not only the non-future adjacencies that are
-        stored in self.graph_dict. To aid this, this function initializes the dictionary graph_full_dict:
-
-        self.graph_full_dict[j][(i, -tau_i)] contains all adjacencies of (j, 0), in particular those for which tau_i < 0.
-        """
-
-        # Build from an empty nested dictionary
-        self.graph_full_dict = {j: {} for j in range(self.N)}
-
-        # Run through the entire nested dictionary self.graph_dict
-        for j in range(self.N):
-            for ((var, lag), link) in self.graph_dict[j].items():
-
-                if link != "":
-                    # Add non-future adjacencies
-                    self.graph_full_dict[j][(var, lag)] = link
-
-                    # Add the future adjacencies 
-                    if lag < 0:
-                        self.graph_full_dict[var][(j, -lag)] = self._reverse_link(link)
-
-        # Return nothing
-        return None
-
-
-    def _get_pair_key_and_new_link(self, A, B, link_AB):
-        """The link from A to B takes the form link_AB. Bring this information into a form appropriate for the output of rule applications"""
-
-        (var_A, lag_A) = A
-        (var_B, lag_B) = B
-
-        if lag_A <= lag_B:
-            return ((var_A, var_B, lag_A - lag_B), link_AB)
-        elif lag_A > lag_B:
-            return ((var_B, var_A, lag_B - lag_A), self._reverse_link(link_AB))
-
-
-    def _match_link(self, pattern, link):
-        """Matches pattern including wildcards with link."""
-        
-        if pattern == '' or link == '':
-            return True if pattern == link else False
-        else:
-            left_mark, middle_mark, right_mark = pattern
-            if left_mark != '*':
-                if left_mark == '+':
-                    if link[0] not in ['<', 'o']: return False
-                else:
-                    if link[0] != left_mark: return False
-
-            if right_mark != '*':
-                if right_mark == '+':
-                    if link[2] not in ['>', 'o']: return False
-                else:
-                    if link[2] != right_mark: return False    
-            
-            if middle_mark != '*' and link[1] != middle_mark: return False    
-                       
-            return True
-
-
-    def _dict2graph(self):
-        """Convert self.graph_dict to graph array of shape (N, N, self.tau_max + 1)."""
-
-        graph = np.zeros((self.N, self.N, self.tau_max + 1), dtype='U3')
-        for j in range(self.N):
-            for adj in self.graph_dict[j]:
-                (i, lag_i) = adj
-                graph[i, j, abs(lag_i)] = self.graph_dict[j][adj]
-
-        return graph
-
-
-    def _find_adj(self, graph, node, patterns, exclude=None, ignore_time_bounds=True):
-        """Find adjacencies of node matching patterns."""
-        
-        # Setup
-        i, lag_i = node
-        if exclude is None: exclude = []
-        if type(patterns) == str:
-            patterns = [patterns]
-
-        # Init
-        adj = []
-        # Find adjacencies going forward/contemp
-        for k, lag_ik in zip(*np.where(graph[i,:,:])):  
-            matches = [self._match_link(patt, graph[i, k, lag_ik]) for patt in patterns]
-            if np.any(matches):
-                match = (k, lag_i + lag_ik)
-                if match not in adj and (k, lag_i + lag_ik) not in exclude and (-self.tau_max <= lag_i + lag_ik <= 0 or ignore_time_bounds):
-                    adj.append(match)
-        
-        # Find adjacencies going backward/contemp
-        for k, lag_ki in zip(*np.where(graph[:,i,:])):  
-            matches = [self._match_link(self._reverse_link(patt), graph[k, i, lag_ki]) for patt in patterns]
-            if np.any(matches):
-                match = (k, lag_i - lag_ki)
-                if match not in adj and (k, lag_i - lag_ki) not in exclude and (-self.tau_max <= lag_i - lag_ki <= 0 or ignore_time_bounds):
-                    adj.append(match)
-     
-        return adj
-        
-
-    def _is_match(self, graph, X, Y, pattern_ij):
-        """Check whether the link between X and Y agrees with pattern_ij"""
-
-        (i, lag_i) = X
-        (j, lag_j) = Y
-        tauij = lag_j - lag_i
-        if abs(tauij) >= graph.shape[2]:
-            return False
-        return ((tauij >= 0 and self._match_link(pattern_ij, graph[i, j, tauij])) or
-               (tauij < 0 and self._match_link(self._reverse_link(pattern_ij), graph[j, i, abs(tauij)])))
-
-
-    def _find_triples(self, pattern_ij, pattern_jk, pattern_ik):
-        """Find triples (i, lag_i), (j, lag_j), (k, lag_k) that match patterns."""
-  
-        # Graph as array makes it easier to search forward AND backward in time
-        graph = self._dict2graph()
-
-        # print(graph[:,:,0])
-        # print(graph[:,:,1])
-        # print("matching ", pattern_ij, pattern_jk, pattern_ik)
-
-        matched_triples = []
-                
-        for i in range(self.N):
-            # Set lag_i = 0 without loss of generality, will be adjusted at end
-            lag_i = 0
-            adjacencies_i = self._find_adj(graph, (i, lag_i), pattern_ij)
-            # print(i, adjacencies_i)
-            for (j, lag_j) in adjacencies_i:
-
-                adjacencies_j = self._find_adj(graph, (j, lag_j), pattern_jk,
-                                          exclude=[(i, lag_i)])
-                # print(j, adjacencies_j)
-                for (k, lag_k) in adjacencies_j:
-                    if self._is_match(graph, (i, lag_i), (k, lag_k), pattern_ik):                            
-                        # Now use stationarity and shift triple such that the right-most
-                        # node (on a line t=..., -2, -1, 0, 1, 2, ...) is at lag 0
-                        righmost_lag = max(lag_i, lag_j, lag_k)
-                        match = ((i, lag_i - righmost_lag), 
-                                 (j, lag_j - righmost_lag),
-                                 (k, lag_k - righmost_lag))
-                        largest_lag = min(lag_i - righmost_lag, lag_j - righmost_lag, lag_k - righmost_lag)
-                        if match not in matched_triples and \
-                            -self.tau_max <= largest_lag <= 0:
-                            matched_triples.append(match)                       
-                
-        return matched_triples  
-
-
-    def _find_quadruples(self, pattern_ij, pattern_jk, pattern_ik, 
-                               pattern_il, pattern_jl, pattern_kl):
-        """Find quadruples (i, lag_i), (j, lag_j), (k, lag_k), (l, lag_l) that match patterns."""
-  
-        # We assume this later
-        assert pattern_il != ''
-
-        # Graph as array makes it easier to search forward AND backward in time
-        graph = self._dict2graph()
-
-        matched_quadruples = []
-                
-        # First get triple ijk
-        ijk_triples = self._find_triples(pattern_ij, pattern_jk, pattern_ik)
-
-        for triple in ijk_triples:
-            # Unpack triple
-            (i, lag_i), (j, lag_j), (k, lag_k) = triple
-
-            # Search through adjacencies
-            adjacencies = set(self._find_adj(graph, (i, lag_i), pattern_il,
-                                          exclude=[(j, lag_j), (k, lag_k)]))
-            if pattern_jl != '':
-                adjacencies = adjacencies.intersection(set(
-                                self._find_adj(graph, (j, lag_j), pattern_jl,
-                                          exclude=[(i, lag_i), (k, lag_k)])))
-            else:
-                adjacencies = set([adj for adj in adjacencies 
-                                if self._is_match(graph, (j, lag_j), adj, '')])
-
-            if pattern_kl != '':
-                adjacencies = adjacencies.intersection(set(
-                                self._find_adj(graph, (k, lag_k), pattern_kl,
-                                          exclude=[(i, lag_i), (j, lag_j)])))
-            else:
-                adjacencies = set([adj for adj in adjacencies 
-                                if self._is_match(graph, (k, lag_k), adj, '')])
-
-            for adj in adjacencies:
-                (l, lag_l) = adj
-                    
-                # Now use stationarity and shift quadruple such that the right-most
-                # node (on a line t=..., -2, -1, 0, 1, 2, ...) is at lag 0
-                righmost_lag = max(lag_i, lag_j, lag_k, lag_l)
-                match = ((i, lag_i - righmost_lag), 
-                         (j, lag_j - righmost_lag),
-                         (k, lag_k - righmost_lag),
-                         (l, lag_l - righmost_lag),
-                         )
-                largest_lag = min(lag_i - righmost_lag, 
-                                  lag_j - righmost_lag, 
-                                  lag_k - righmost_lag,
-                                  lag_l - righmost_lag,
-                                  )
-                if match not in matched_quadruples and \
-                    -self.tau_max <= largest_lag <= 0:
-                    matched_quadruples.append(match)                       
-                
-        return matched_quadruples 
-
-
-    def _get_R4_discriminating_paths(self, triple, max_length = np.inf):
-        """Find all discriminating paths starting from triple"""
-
-        def _search(path_taken, max_length):
-
-            # Get the last visited node and its link to Y
-            last_node = path_taken[-1]
-            link_to_Y = self._get_link(last_node, path_taken[0])
-
-            # Base Case: If the current path is a discriminating path, return it as single entry of a list
-            if len(path_taken) > 3 and link_to_Y == "":
-                return [path_taken]            
-
-            # If the current path is not a discriminating path, continue the path
-            paths = []
-
-            if self._get_link(last_node, path_taken[-2])[0] == "<" and link_to_Y == "-->" and len(path_taken) < max_length:
-
-                # Search through all adjacencies of the last node
-                for (var, lag) in self.graph_full_dict[last_node[0]].keys():
-
-                    # Build the next node and get its link to the previous
-                    next_node = (var, lag + last_node[1])
-                    next_link = self._get_link(next_node, last_node)
-
-                    # Check whether this node can be visited
-                    if next_node[1] <= 0 and next_node[1] >= -self.tau_max and next_node not in path_taken and self._match_link("*->", next_link):
-
-                        # Recursive call
-                        paths.extend(_search(path_taken[:] + [next_node], max_length))
-
-            # Return the list of discriminating paths
-            return paths
-
-        # Unpack the triple
-        (W, V, Y) = triple
-
-        # Return all discriminating paths starting at this triple
-        return _search([Y, V, W], max_length)
-
-
     def _get_potentially_directed_uncovered_paths(self, start_node, end_node, initial_allowed_patterns):
-        """Find all potentiall directed uncoverged paths from start_node to end_node whose first link takes one the forms specified by
-        initial_allowed_patters"""
+        """Find all potentially directed uncovered paths from start_node to end_node whose first link takes one of the forms specified by
+        initial_allowed_patterns"""
 
         assert start_node != end_node
 
@@ -3521,7 +2940,7 @@ class LPCMCI(PCMCIbase):
             # List for outputting potentially directed uncovered paths
             paths = []
 
-            # The last visited note becomes the new start_node
+            # The last visited node becomes the new start_node
             start_node = path_taken[-1]
 
             # Base case: End node has been reached
@@ -3546,12 +2965,12 @@ class LPCMCI(PCMCIbase):
                     # ... are non-adjacent to the node before start_node
                     if len(path_taken) >= 2 and self._get_link(path_taken[-2], next_node) != "":
                         continue
-                    # ... whose link with start_node matches one of the allowed patters
+                    # ... whose link with start_node matches one of the allowed patterns
                     link = self._get_link(start_node, next_node)
                     if not any([self._match_link(pattern = pattern, link = link) for pattern in allowed_patterns]):
                         continue
 
-                    # Determine the allowed patters for the next recursive call
+                    # Determine the allowed patterns for the next recursive call
                     if self._match_link(pattern='o*o', link=link):
                         new_allowed_patters = ["o*o", "o*>", "-*>"]
                     elif self._match_link(pattern='o*>', link=link) or self._match_link(pattern='-*>', link=link):
@@ -3589,61 +3008,3 @@ class LPCMCI(PCMCIbase):
             return self.pval_max_val[Y[0]][X]
         else:
             return self.pval_max_val[X[0]][Y]    
-
-    def _delete_sepsets(self, X, Y):
-        """Delete all separating sets of X and Y. Y is assumed to be at lag 0"""
-
-        # Unpack X and Y
-        (i, lag_i) = X
-        (j, lag_j) = Y
-
-        assert lag_j == 0
-
-        # Save the sepset
-        if lag_i < 0 or i < j:
-            self.sepsets[j][X] = set()
-        else:
-            self.sepsets[i][Y] = set()
-
-
-if __name__ == '__main__':
-
-    from tigramite.independence_tests.parcorr import ParCorr
-    import tigramite.data_processing as pp
-    from tigramite.toymodels import structural_causal_processes as toys
-    import tigramite.plotting as tp
-    from matplotlib import pyplot as plt
-
-    # Example process to play around with
-    # Each key refers to a variable and the incoming links are supplied
-    # as a list of format [((var, -lag), coeff, function), ...]
-    def lin_f(x): return x
-    def nonlin_f(x): return (x + 5. * x ** 2 * np.exp(-x ** 2 / 20.))
-
-    links = {0: [((0, -1), 0.9, lin_f), ((3, -1), -0.6, lin_f)],
-             1: [((1, -1), 0.9, lin_f), ((3, -1), 0.6, lin_f)],
-             2: [((2, -1), 0.9, lin_f), ((1, -1), 0.6, lin_f)],
-             3: [],
-             }
-
-    full_data, nonstat = toys.structural_causal_process(links,
-                        T=1000, seed=7)
-    
-    # We now remove variable 3 which plays the role of a hidden confounder
-    data = full_data[:, [0, 1, 2]]
-
-    # Data must be array of shape (time, variables)
-    print(data.shape)
-    dataframe = pp.DataFrame(data)
-    cond_ind_test = ParCorr(significance='fixed_thres')
-    lpcmci = LPCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test)
-    results = lpcmci.run_lpcmci(tau_max=2, pc_alpha=0.01)
-
-    # # For a proper causal interpretation of the graph see the paper!
-    # print(results['graph'])
-    # tp.plot_graph(graph=results['graph'], val_matrix=results['val_matrix'])
-    # plt.show()
-
-    # results = lpcmci.run_sliding_window_of(
-    #     window_step=499, window_length=500,
-    #     method='run_lpcmci', method_args={'tau_max':1})

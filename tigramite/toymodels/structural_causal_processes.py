@@ -1,15 +1,16 @@
 """Tigramite toymodels."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 from __future__ import print_function
-from collections import defaultdict, OrderedDict
-import sys
-import warnings
+from collections import defaultdict
 import copy
 import math
 import numpy as np
+# Re-exported here, where they have always been importable from
+from tigramite._link_utils import (  # noqa: F401
+    get_minmax_lag as _get_minmax_lag, links_to_graph)
 import scipy.sparse
 import scipy.sparse.linalg
 import itertools
@@ -28,7 +29,7 @@ def _generate_noise(covar_matrix, time=1000, use_inverse=False):
         Negate the off-diagonal elements and invert the covariance matrix
         before use
 
-    return_eigenvectors
+    Returns
     -------
     noise : array
         Random noise generated according to covar_matrix
@@ -96,14 +97,16 @@ def _check_stability(graph):
 
 def _check_initial_values(initial_values, shape):
     """
-    Raises a AssertionError if the input initial values:
+    Raises an AssertionError if the input initial values:
         * Are not a numpy array OR
         * Do not have the shape (n_nodes, max_delay+1)
 
     Parameters
     ----------
-    graph : array
-        Lagged connectivity matrices. Shape is (n_nodes, n_nodes, max_delay+1)
+    initial_values : array
+        Initial values of the process.
+    shape : tuple
+        Required shape, (n_nodes, max_delay+1).
     """
     # Ensure it is a numpy array
     assert isinstance(initial_values, np.ndarray),\
@@ -147,13 +150,13 @@ def _var_network(graph,
         Flag to add random noise or not
     inno_cov : array, optional (default: None)
         Covariance matrix of innovations.
-    invert_inno : bool, optional (defualt : False)
+    invert_inno : bool, optional (default : False)
         Flag to negate off-diagonal elements of inno_cov and invert it before
         using it as the covariance matrix of innovations
     T : int, optional (default: 100)
         Sample size.
 
-    initial_values : array, optional (defult: None)
+    initial_values : array, optional (default: None)
         Initial values for each node. Shape is (n_nodes, max_delay+1), i.e. must
         be of shape (graph.shape[1], graph.shape[2]).
 
@@ -227,13 +230,13 @@ def _iter_coeffs(parents_neighbors_coeffs):
 
 def _check_parent_neighbor(parents_neighbors_coeffs):
     """
-    Checks to insure input parent-neighbor connectivity input is sane.  This
+    Checks to ensure input parent-neighbor connectivity input is sane.  This
     means that:
         * all time lags are non-positive
         * all parent nodes are included as nodes themselves
         * all node indexing is contiguous
         * all node indexing starts from zero
-    Raises a ValueError if any one of these conditions are not met.
+    Raises a ValueError if any one of these conditions is not met.
 
     Parameters
     ----------
@@ -521,13 +524,31 @@ class _Graph():
         self.V = vertices 
   
     def addEdge(self,u,v):
-        """Adding edge to graph."""
+        """Adding edge to graph.
+
+        Parameters
+        ----------
+        u : int
+            Source vertex.
+        v : int
+            Target vertex.
+        """
         self.graph[u].append(v) 
   
     def isCyclicUtil(self, v, visited, recStack): 
-        """Utility function to return whether graph is cyclic."""
+        """Utility function to return whether graph is cyclic.
+
+        Parameters
+        ----------
+        v : int
+            Current vertex.
+        visited : list of bool
+            Visited flags per vertex.
+        recStack : list of bool
+            Flags of the vertices in the current recursion stack.
+        """
         # Mark current node as visited and
-        # adds to recursion stack 
+        # add to recursion stack 
         visited[v] = True
         recStack[v] = True
   
@@ -541,7 +562,7 @@ class _Graph():
             elif recStack[neighbour] == True: 
                 return True
   
-        # The node needs to be poped from  
+        # The node needs to be popped from  
         # recursion stack before function ends 
         recStack[v] = False
         return False
@@ -557,7 +578,17 @@ class _Graph():
         return False
   
     def topologicalSortUtil(self,v,visited,stack):
-        """A recursive function used by topologicalSort ."""
+        """A recursive function used by topologicalSort.
+
+        Parameters
+        ----------
+        v : int
+            Current vertex.
+        visited : list of bool
+            Visited flags per vertex.
+        stack : list
+            Stack collecting the vertices in topological order.
+        """
         # Mark the current node as visited.
         visited[v] = True
 
@@ -583,18 +614,39 @@ class _Graph():
 
         return stack
 
-def structural_causal_process_ensemble(realizations=10, ensemble_seed=None, **kwargs):
+def structural_causal_process_ensemble(realizations=10, ensemble_seed=None,
+                                       node_classification=None, **kwargs):
     """Returns an ensemble of time series generated from a structural causal process.
 
     This adds an ensemble dimension to the output of structural_causal_process.
+    The realizations can share context variables: with ``node_classification``,
+    temporal context variables have the same time series in all realizations
+    (datasets) and spatial context variables are constant in time but differ
+    between realizations, as in the multiple datasets with latent contexts
+    of J-PCMCI+ (Günther et al., 2023).
 
     See docstring of structural_causal_process for details.
 
     Parameters
     ----------
+    realizations : int, optional (default: 10)
+        Number of ensemble members (realizations, datasets) to generate.
     ensemble_seed : int, optional (default: None)
         Random seed for entire ensemble.
-    ** kwargs : 
+    node_classification : dict, optional (default: None)
+        Dictionary of form {j: node_type} for all variables, with node_type
+        one of 'system', 'time_context', 'space_context'. Temporal context
+        variables are generated once, from their links among themselves, and
+        are the same in all realizations. Spatial context variables are drawn
+        once per realization, from their contemporaneous links among
+        themselves, and are constant in time. System variables are generated
+        in each realization with the context variables as hard interventions.
+        Temporal context variables may only have temporal context parents,
+        spatial context variables only contemporaneous spatial context
+        parents. Noises must then be None or a list of callables; the noise
+        of a spatial context variable is called with the number of
+        realizations. If None, all variables are system variables.
+    ** kwargs :
         Arguments of structural_causal_process.
 
     Returns
@@ -602,9 +654,17 @@ def structural_causal_process_ensemble(realizations=10, ensemble_seed=None, **kw
     data : array-like
         Data generated from this process, shape (M, T, N).
     nonvalid : bool
-        Indicates whether data has NaNs or infinities.
+        Indicates whether data has NaNs or infinities. False does not prove
+        that the process is stationary: a process with a unit root or a
+        slowly growing one does not overflow within T time steps. For
+        stationarity use ``check_stationarity`` (see there for when it
+        applies).
 
     """
+
+    if node_classification is not None:
+        return _context_process_ensemble(realizations, ensemble_seed,
+                                         node_classification, **kwargs)
 
     nonvalid = False
     for m in range(realizations):
@@ -617,7 +677,7 @@ def structural_causal_process_ensemble(realizations=10, ensemble_seed=None, **kw
 
         # Get data
         data, nonvalid_here = structural_causal_process(seed=seed_here, **kwargs)
-        
+
         # Update non-validity
         if nonvalid_here:
             nonvalid = True
@@ -628,6 +688,130 @@ def structural_causal_process_ensemble(realizations=10, ensemble_seed=None, **kw
         data_ensemble[m] = data
 
     return data_ensemble, nonvalid
+
+
+def _sub_links(links, nodes):
+    """Links among the given nodes, renumbered to 0, ..., len(nodes)-1."""
+    new = {j: k for k, j in enumerate(nodes)}
+    return {new[j]: [((new[i], lag), coeff, func)
+                     for ((i, lag), coeff, func) in links[j]]
+            for j in nodes}
+
+
+def _context_process_ensemble(realizations, ensemble_seed, node_classification,
+                              links, T, noises=None, intervention=None,
+                              intervention_type='hard', transient_fraction=0.2):
+    """Ensemble with temporal and spatial context variables, see
+    structural_causal_process_ensemble."""
+
+    node_types = ('system', 'time_context', 'space_context')
+    if set(node_classification) != set(links):
+        raise ValueError("node_classification must have the same keys as "
+                         "links.")
+    if any(t not in node_types for t in node_classification.values()):
+        raise ValueError("node_classification values must be in %s."
+                         % str(node_types))
+    nodes = {t: sorted(j for j in links if node_classification[j] == t)
+             for t in node_types}
+    for j in nodes['time_context']:
+        for ((i, lag), _, _) in links[j]:
+            if node_classification[i] != 'time_context':
+                raise ValueError("Temporal context variable %d can only have "
+                                 "temporal context parents." % j)
+    for j in nodes['space_context']:
+        for ((i, lag), _, _) in links[j]:
+            if node_classification[i] != 'space_context' or lag != 0:
+                raise ValueError("Spatial context variable %d can only have "
+                                 "contemporaneous spatial context parents."
+                                 % j)
+    if noises is not None and (isinstance(noises, np.ndarray)
+                               or not all(callable(n) for n in noises)):
+        raise ValueError("With node_classification, noises must be None or a "
+                         "list of callables.")
+    if intervention is not None:
+        if any(node_classification[j] != 'system' for j in intervention):
+            raise ValueError("Only system variables can be intervened on.")
+        if isinstance(intervention_type, str):
+            intervention_type = {j: intervention_type for j in intervention}
+
+    # Independent seeds for the temporal context, the spatial context and
+    # the system variables of every realization
+    if isinstance(ensemble_seed, np.random.SeedSequence):
+        seed_sequence = ensemble_seed
+    else:
+        seed_sequence = np.random.SeedSequence(ensemble_seed)
+    seeds = [int(child.generate_state(1)[0])
+             for child in seed_sequence.spawn(realizations + 2)]
+
+    def _noises(sub_nodes):
+        return None if noises is None else [noises[j] for j in sub_nodes]
+
+    nonvalid = False
+
+    # The context variables also act during the transient, so that the
+    # returned system variables are in the state that belongs to their
+    # contexts from the first time step on. The system is therefore generated
+    # for transient + T time steps without a further transient.
+    transient = int(math.floor(transient_fraction * T))
+    T_total = T + transient
+
+    # Temporal context: one time series for all realizations
+    data_time = None
+    if len(nodes['time_context']) > 0:
+        data_time, nonvalid_here = structural_causal_process(
+            _sub_links(links, nodes['time_context']), T=T_total,
+            noises=_noises(nodes['time_context']),
+            transient_fraction=transient_fraction, seed=seeds[0])
+        nonvalid |= nonvalid_here
+
+    # Spatial context: one value per realization
+    data_space = None
+    if len(nodes['space_context']) > 0:
+        data_space, nonvalid_here = structural_causal_process(
+            _sub_links(links, nodes['space_context']), T=realizations,
+            noises=_noises(nodes['space_context']),
+            transient_fraction=0., seed=seeds[1])
+        nonvalid |= nonvalid_here
+
+    # Interventions on system variables act on the returned T time steps only
+    intervention_here = {}
+    types_here = {}
+    if intervention is not None:
+        for j in intervention:
+            values = np.atleast_1d(intervention[j]).astype('float64')
+            if len(values) != T:
+                raise ValueError("intervention array for j=%s must be of "
+                                 "length T = %d" % (j, T))
+            intervention_here[j] = np.concatenate(
+                [np.full(transient, np.nan), values])
+            types_here[j] = intervention_type[j]
+
+    data_ensemble = np.zeros((realizations, T, len(links)), dtype='float32')
+    for m in range(realizations):
+        # The context variables enter as hard interventions
+        for k, j in enumerate(nodes['time_context']):
+            intervention_here[j] = data_time[:, k]
+            types_here[j] = 'hard'
+        for k, j in enumerate(nodes['space_context']):
+            intervention_here[j] = np.repeat(data_space[m, k], T_total)
+            types_here[j] = 'hard'
+
+        data, nonvalid_here = structural_causal_process(
+            links, T=T_total, noises=noises,
+            intervention=intervention_here if intervention_here else None,
+            intervention_type=types_here,
+            transient_fraction=0., seed=seeds[2 + m])
+        nonvalid |= nonvalid_here
+        data = data[transient:]
+        # Without transient the first max_lag time steps are not generated
+        # from the links; the contexts are set there, too
+        for k, j in enumerate(nodes['time_context']):
+            data[:, j] = data_time[transient:, k]
+        for k, j in enumerate(nodes['space_context']):
+            data[:, j] = data_space[m, k]
+        data_ensemble[m] = data
+
+    return data_ensemble, bool(nonvalid)
 
 def structural_causal_process(links, T, noises=None, 
                         intervention=None, intervention_type='hard',
@@ -687,7 +871,11 @@ def structural_causal_process(links, T, noises=None,
     data : array-like
         Data generated from this process, shape (T, N).
     nonvalid : bool
-        Indicates whether data has NaNs or infinities.
+        Indicates whether data has NaNs or infinities. False does not prove
+        that the process is stationary: a process with a unit root or a
+        slowly growing one does not overflow within T time steps. For
+        stationarity use ``check_stationarity`` (see there for when it
+        applies).
 
     """
     random_state = np.random.RandomState(seed)
@@ -714,7 +902,6 @@ def structural_causal_process(links, T, noises=None,
             var, lag = link_props[0]
             coeff = link_props[1]
             func = link_props[2]
-            if lag == 0: contemp = True
             if var not in range(N):
                 raise ValueError("var must be in 0..{}.".format(N-1))
             if 'float' not in str(type(coeff)):
@@ -728,7 +915,7 @@ def structural_causal_process(links, T, noises=None,
                 contemp_dag.addEdge(var, j)
 
     if contemp_dag.isCyclic() == 1: 
-        raise ValueError("Contemporaneous links must not contain cycle.")
+        raise ValueError("Contemporaneous links must not contain a cycle.")
 
     causal_order = contemp_dag.topologicalSort() 
 
@@ -777,33 +964,8 @@ def structural_causal_process(links, T, noises=None,
 
     return data, nonvalid
 
-def _get_minmax_lag(links):
-    """Helper function to retrieve tau_min and tau_max from links.
-    """
-
-    N = len(links)
-
-    # Get maximum time lag
-    min_lag = np.inf
-    max_lag = 0
-    for j in range(N):
-        for link_props in links[j]:
-            if len(link_props) > 2:
-                var, lag = link_props[0]
-                coeff = link_props[1]
-                # func = link_props[2]
-                if not isinstance(coeff, float) or coeff != 0.:
-                    min_lag = min(min_lag, abs(lag))
-                    max_lag = max(max_lag, abs(lag))
-            else:
-                var, lag = link_props
-                min_lag = min(min_lag, abs(lag))
-                max_lag = max(max_lag, abs(lag))   
-
-    return min_lag, max_lag
-
 def _get_parents(links, exclude_contemp=False):
-    """Helper function to parents from links
+    """Helper function to get parents from links
     """
 
     N = len(links)
@@ -823,7 +985,7 @@ def _get_parents(links, exclude_contemp=False):
     return parents
 
 def _get_children(parents):
-    """Helper function to children from parents
+    """Helper function to get children from parents
     """
 
     N = len(parents)
@@ -835,54 +997,6 @@ def _get_children(parents):
             children[i].append((j, abs(tau)))
 
     return children
-
-def links_to_graph(links, tau_max=None):
-    """Helper function to convert dictionary of links to graph array format.
-
-    Parameters
-    ---------
-    links : dict
-        Dictionary of form {0:[((0, -1), coeff, func), ...], 1:[...], ...}.
-        Also format {0:[(0, -1), ...], 1:[...], ...} is allowed.
-    tau_max : int or None
-        Maximum lag. If None, the maximum lag in links is used.
-
-    Returns
-    -------
-    graph : array of shape (N, N, tau_max+1)
-        Matrix format of graph with 1 for true links and 0 else.
-    """
-    N = len(links)
-
-    # Get maximum time lag
-    min_lag, max_lag = _get_minmax_lag(links)
-
-    # Set maximum lag
-    if tau_max is None:
-        tau_max = max_lag
-    else:
-        if max_lag > tau_max:
-            raise ValueError("tau_max is smaller than maximum lag = %d "
-                             "found in links, use tau_max=None or larger "
-                             "value" % max_lag)
-
-    graph = np.zeros((N, N, tau_max + 1), dtype='<U3')
-    for j in links.keys():
-        for link_props in links[j]:
-            if len(link_props) > 2:
-                var, lag = link_props[0]
-                coeff = link_props[1]
-                if coeff != 0.:
-                    graph[var, j, abs(lag)] = "-->"
-                    if lag == 0:
-                        graph[j, var, 0] = "<--"
-            else:
-                var, lag = link_props
-                graph[var, j, abs(lag)] = "-->"
-                if lag == 0:
-                    graph[j, var, 0] = "<--"
-
-    return graph
 
 def dag_to_links(dag):
     """Helper function to convert DAG graph to dictionary of parents.
@@ -906,7 +1020,7 @@ def dag_to_links(dag):
         raise ValueError("graph must be a DAG.")
 
     for (i, j, tau) in zip(*np.where(dag=='-->')):
-        parents[j].append((i, -tau))
+        parents[int(j)].append((int(i), -int(tau)))
 
     return parents
 
@@ -922,8 +1036,12 @@ def generate_structural_causal_process(
                 noise_means=[0.],
                 noise_sigmas=[0.5, 2.],
                 noise_seed=None,
-                seed=None):
-    """"Randomly generates a structural causal process based on input characteristics.
+                seed=None,
+                linear_tail_threshold=None,
+                ensure_stationarity=False,
+                max_stationarity_attempts=1000,
+                dispersed_lags=False):
+    """Randomly generates a structural causal process based on input characteristics.
 
     The process has the form 
 
@@ -931,7 +1049,7 @@ def generate_structural_causal_process(
               c^i_{\\tau} f^i_{\\tau}(X^i_{t-\\tau})
 
     where ``j = 1, ..., N``. Here the properties of :math:`\\eta^j_t` are
-    randomly frawn from the noise parameters (see below), :math:`pa
+    randomly drawn from the noise parameters (see below), :math:`pa
     (X^j_t)` are the causal parents drawn randomly such that in total ``L``
     links occur out of which ``contemp_fraction`` are contemporaneous and
     their time lags are drawn from ``[0 or 1..max_lag]``, the
@@ -946,17 +1064,26 @@ def generate_structural_causal_process(
     factor. The noise distributions of :math:`\\eta^j` are returned in
     ``noises``, see specifics below.
 
-    The process might be non-stationary. In case of asymptotically linear
-    dependency functions and no contemporaneous links this can be checked with
-    ``check_stationarity(...)``. Otherwise check by generating a large sample
-    and test for np.inf.
+    The process might be non-stationary. If every dependency function
+    behaves like the identity for large ``|x|`` (slope 1), this can be checked
+    with ``check_stationarity(...)``, also with contemporaneous links. This
+    holds for 'linear', for 'nonlinear', and for any function if
+    ``linear_tail_threshold`` is set. Otherwise check by generating a large
+    sample and testing for np.inf, which does not detect a process that
+    grows only slowly.
 
     Parameters
     ---------
     N : int
         Number of variables.
     L : int
-        Number of cross-links between two different variables.
+        Number of cross-links between two different variables. Each directed
+        pair (i, j) carries at most one link, so at most ``N*(N-1)`` links
+        are generated; of these, ``int(contemp_fraction*min(L, N*(N-1)))``
+        are contemporaneous, capped at ``N*(N-1)/2`` to keep the
+        contemporaneous graph acyclic (excess contemporaneous links are
+        dropped, not converted to lagged ones). Lagged links may form
+        feedback cycles, e.g., ``i -> j`` and ``j -> i`` for ``N=2, L=2``.
     dependency_funcs : list
         List of callables or strings 'linear' or 'nonlinear' for a linear and a specific nonlinear function
         that is asymptotically linear.
@@ -972,15 +1099,44 @@ def generate_structural_causal_process(
         List of noise functions. Either in
         {'gaussian', 'weibull', 'uniform'} or user-specified, in which case
         it must be parametrized just by the size parameter. E.g. def beta
-        (T): return np.random.beta(a=1, b=0.5, T)
+        (T): return np.random.beta(a=1, b=0.5, size=T)
     noise_means : list
         Noise mean. Only used for noise in {'gaussian', 'weibull', 'uniform'}.
     noise_sigmas : list
         Noise standard deviation. Only used for noise in {'gaussian', 'weibull', 'uniform'}.   
+    linear_tail_threshold : float, optional (default: None)
+        If not None, every dependency function ``f`` is blended toward the
+        identity for ``|x| > linear_tail_threshold``: the output ramps from
+        ``f(x)`` at ``|x| = threshold`` to exactly ``x`` at
+        ``|x| = 2*threshold`` and beyond. Hence ``f(x) -> x`` with unit
+        asymptotic slope and no offset, so a link's asymptotic gain is exactly
+        its coefficient. Within ``[-threshold, threshold]`` the function is
+        unchanged. This both bounds the process and makes the linear-VAR
+        ``check_stationarity`` test rigorous.
+    ensure_stationarity : bool, optional (default: False)
+        If True, models are repeatedly regenerated (the first attempt with
+        ``seed``, further ones with seeds derived from ``seed`` and the
+        attempt number)
+        until ``check_stationarity`` reports a stationary process, up to
+        ``max_stationarity_attempts`` times. The stationarity test treats
+        each dependency function as the identity for large ``|x|``, so it is
+        only rigorous when ``linear_tail_threshold`` is set or all dependency
+        functions have this property (as 'linear' and 'nonlinear'); see
+        Notes.
+    max_stationarity_attempts : int, optional (default: 1000)
+        Maximum number of regeneration attempts when ``ensure_stationarity``
+        is True. A RuntimeError is raised if no stationary model is found.
     seed : int
         Random seed to draw the above random functions from.
     noise_seed : int
         Random seed for noise function random generator.
+    dispersed_lags : bool, optional (default: False)
+        If True, each cross-link is spread over all its lags instead of one
+        drawn lag: a lagged link over the lags ``1..max_lag``, a
+        contemporaneous link over ``0..max_lag``. Each lag gets the drawn
+        coefficient divided by the number of lags, so that the summed effect
+        equals the coefficient. Not available with ``'nonlinear'``
+        dependency functions. The default draws one lag per link.
 
     Returns
     -------
@@ -988,131 +1144,243 @@ def generate_structural_causal_process(
         Dictionary of form {0:[((0, -1), coeff, func), ...], 1:[...], ...}.
     noises : list
         List of N noise functions to call by noise(T) where T is the time series length.
+
+    Notes
+    -----
+    ``check_stationarity`` decides stationarity from the linear (structural)
+    VAR companion matrix, i.e. it uses the coupling coefficients and ignores
+    the shape of the dependency functions. It thus assumes that each function
+    behaves like the identity for large ``|x|`` (slope 1), so that the
+    asymptotic gain of a link is its coefficient. This holds for 'linear' and
+    'nonlinear'. With ``linear_tail_threshold`` set, every function is the
+    identity beyond ``2*linear_tail_threshold``, so the test is rigorous.
+    For other functions it is only a heuristic: with an asymptotic slope
+    other than 1 the gain of a link is misjudged, and for bounded functions
+    (e.g. tanh) a stationary process can be reported as non-stationary. In
+    that case verify by simulating a long sample and testing for np.inf,
+    which does not detect a process that grows only slowly.
     """
-    
-    # Init random states
-    random_state = np.random.RandomState(seed)
-    random_state_noise = np.random.RandomState(noise_seed)
 
     def linear(x): return x
     def nonlinear(x): return (x + 5. * x**2 * np.exp(-x**2 / 20.))
 
-    if max_lag == 0:
-        contemp_fraction = 1.
+    def _make_asymptotically_linear(func, threshold):
+        # Blend func toward the identity for |x| > threshold: the output is a
+        # convex combination of func(x) and x with a weight that ramps from 0
+        # at |x| = threshold to 1 at |x| = 2*threshold, and equals the identity
+        # beyond. Thus f(x) -> x exactly as x -> +/- infty, with NO constant
+        # offset and unit asymptotic slope. Normalizing the tail to the
+        # identity (rather than func's local slope/value) is what makes the
+        # linear (structural) VAR companion-matrix test in check_stationarity
+        # rigorous for the generated process: a link's asymptotic gain is then
+        # exactly its coefficient. Within [-threshold, threshold] the function
+        # is unchanged, preserving the intended nonlinearity.
+        t = float(threshold)
 
-    if contemp_fraction > 0.:
-        ordered_pairs = list(itertools.combinations(range(N), 2))
-        max_poss_links = min(L, len(ordered_pairs))
-        L_contemp = int(contemp_fraction*max_poss_links)
-        L_lagged = max_poss_links - L_contemp
-    else:
-        L_lagged = L
-        L_contemp = 0
+        def wrapped(x):
+            x = np.asarray(x, dtype=float)
+            scalar = (x.ndim == 0)
+            f = np.asarray(func(x), dtype=float)
+            weight = np.clip((np.abs(x) - t) / t, 0., 1.)
+            out = (1. - weight) * f + weight * x
+            return float(out) if scalar else out
+        return wrapped
 
-    # Random order
-    causal_order = list(random_state.permutation(N))
+    if dispersed_lags and any(isinstance(f, str) and f == 'nonlinear'
+                              for f in dependency_funcs):
+        raise ValueError("dispersed_lags=True is not available with "
+                         "'nonlinear' dependency functions.")
 
-    # Init link dict
-    links = dict([(i, []) for i in range(N)])
+    def _generate_model(model_seed):
+        # Init random states
+        random_state = np.random.RandomState(model_seed)
+        random_state_noise = np.random.RandomState(noise_seed)
 
-    # Generate auto-dependencies at lag 1
-    if max_lag > 0:
-        for i in causal_order:
-            a = random_state.choice(auto_coeffs)
-            if a != 0.:
-                links[i].append(((int(i), -1), float(a), linear))
+        local_contemp_fraction = contemp_fraction
+        if max_lag == 0:
+            local_contemp_fraction = 1.
 
-    # Non-cyclic contemp random pairs of links such that
-    # index of cause < index of effect
-    # Take up to (!) L_contemp links
-    ordered_pairs = list(itertools.combinations(range(N), 2))
-    random_state.shuffle(ordered_pairs)
-    contemp_links = [(causal_order[pair[0]], causal_order[pair[1]]) 
-                    for pair in ordered_pairs[:L_contemp]]
+        # Link budget. Each directed pair (i, j), i != j, carries at most one
+        # cross-link, so at most N(N-1) links exist in total. Contemporaneous
+        # links must form a DAG, i.e., at most one contemporaneous link per
+        # unordered pair {i, j}: at most N(N-1)/2 of them. Lagged links are
+        # unconstrained and may close feedback loops, including i -> j and
+        # j -> i (both lagged, or one contemporaneous and one lagged).
+        # Hence only the contemporaneous count is capped at N(N-1)/2; the
+        # total is capped at N(N-1). Requested contemporaneous links beyond
+        # the acyclicity cap are dropped, not converted into lagged links.
+        n_directed_pairs = N*(N - 1)
+        n_undirected_pairs = n_directed_pairs // 2
+        max_poss_links = min(L, n_directed_pairs)
+        L_contemp_requested = int(local_contemp_fraction*max_poss_links)
+        L_contemp = min(L_contemp_requested, n_undirected_pairs)
+        L_lagged = max_poss_links - L_contemp_requested
 
-    # Possibly cyclic lagged random pairs of links 
-    # where we remove already chosen contemp links
-    # Take up to (!) L_contemp links
-    unordered_pairs = list(itertools.permutations(range(N), 2))
-    unordered_pairs = list(set(unordered_pairs) - set(ordered_pairs[:L_contemp]))
-    random_state.shuffle(unordered_pairs)
-    lagged_links = [(causal_order[pair[0]], causal_order[pair[1]]) 
-                    for pair in unordered_pairs[:L_lagged]]
+        # Random order
+        causal_order = list(random_state.permutation(N))
 
-    chosen_links = lagged_links + contemp_links
+        # Init link dict
+        links = dict([(i, []) for i in range(N)])
 
-    # Populate links
-    for (i, j) in chosen_links:
+        # Generate auto-dependencies at lag 1
+        if max_lag > 0:
+            for i in causal_order:
+                a = random_state.choice(auto_coeffs)
+                if a != 0.:
+                    links[i].append(((int(i), -1), float(a), linear))
 
-        # Choose lag
-        if (i, j) in contemp_links:
-            tau = 0
+        # Acyclic contemporaneous links: pairs (a, b) with a < b in the
+        # random causal order, so at most one per unordered pair.
+        dag_pairs = list(itertools.combinations(range(N), 2))
+        random_state.shuffle(dag_pairs)
+        contemp_pairs = dag_pairs[:L_contemp]
+        contemp_links = [(causal_order[pair[0]], causal_order[pair[1]])
+                        for pair in contemp_pairs]
+
+        # Possibly cyclic lagged links over all directed pairs, excluding
+        # only the exact directed pairs already used contemporaneously.
+        # The reverse direction of a contemporaneous link stays available.
+        # (Set difference kept as is for seed-reproducibility.)
+        directed_pairs = list(itertools.permutations(range(N), 2))
+        directed_pairs = list(set(directed_pairs) - set(contemp_pairs))
+        random_state.shuffle(directed_pairs)
+        lagged_links = [(causal_order[pair[0]], causal_order[pair[1]])
+                        for pair in directed_pairs[:L_lagged]]
+
+        chosen_links = lagged_links + contemp_links
+
+        # Populate links
+        for (i, j) in chosen_links:
+
+            if dispersed_lags:
+                # Spread the link over all its lags (lagged links 1..max_lag,
+                # contemporaneous links 0..max_lag) with the coefficient
+                # split equally
+                lags = range(0 if (i, j) in contemp_links else 1, max_lag + 1)
+                c = float(random_state.choice(dependency_coeffs))
+                if c != 0:
+                    func = random_state.choice(dependency_funcs)
+                    if func == 'linear':
+                        func = linear
+                    if linear_tail_threshold is not None:
+                        func = _make_asymptotically_linear(func, linear_tail_threshold)
+                    links[j] += [((int(i), -tau), c / len(lags), func)
+                                 for tau in lags]
+                continue
+
+            # Choose lag
+            if (i, j) in contemp_links:
+                tau = 0
+            else:
+                tau = int(random_state.randint(1, max_lag+1))
+
+            # Choose dependency
+            c = float(random_state.choice(dependency_coeffs))
+            if c != 0:
+                func = random_state.choice(dependency_funcs)
+                if func == 'linear':
+                    func = linear
+                elif func == 'nonlinear':
+                    func = nonlinear
+
+                if linear_tail_threshold is not None:
+                    func = _make_asymptotically_linear(func, linear_tail_threshold)
+
+                links[j].append(((int(i), -tau), c, func))
+
+        # Now generate noise functions
+        # Either choose among pre-defined noise types or supply your own
+        class NoiseModel:
+            def __init__(self, mean=0., sigma=1.):
+                self.mean = mean
+                self.sigma = sigma
+            def gaussian(self, T):
+                # Get zero-mean unit variance gaussian distribution
+                return self.mean + self.sigma*random_state_noise.randn(T)
+            def weibull(self, T):
+                # Get zero-mean sigma variance weibull distribution
+                a = 2
+                mean = scipy.special.gamma(1./a + 1)
+                variance = scipy.special.gamma(2./a + 1) - scipy.special.gamma(1./a + 1)**2
+                return self.mean + self.sigma*(random_state_noise.weibull(a=a, size=T) - mean)/np.sqrt(variance)
+            def uniform(self, T):
+                # Get zero-mean sigma variance uniform distribution
+                mean = 0.5
+                variance = 1./12.
+                return self.mean + self.sigma*(random_state_noise.uniform(size=T) - mean)/np.sqrt(variance)
+
+        noises = []
+        for j in links:
+            noise_dist = random_state.choice(noise_dists)
+            noise_mean = random_state.choice(noise_means)
+            noise_sigma = random_state.choice(noise_sigmas)
+
+            if noise_dist in ['gaussian', 'weibull', 'uniform']:
+                noise = getattr(NoiseModel(mean = noise_mean, sigma = noise_sigma), noise_dist)
+            else:
+                noise = noise_dist
+
+            noises.append(noise)
+
+        return links, noises
+
+    if not ensure_stationarity:
+        return _generate_model(seed)
+
+    # Repeatedly regenerate until the linear (structural) VAR stationarity
+    # test passes. Note this test is rigorous only for asymptotically linear
+    # dependency functions (see Notes); set linear_tail_threshold to
+    # guarantee that property.
+    # The first attempt uses seed itself, so a model that is stationary at the
+    # first draw equals the one for ensure_stationarity=False. Further
+    # attempts use model seeds derived from (seed, attempt): incremented
+    # seeds (seed + attempt) would let neighbouring seeds end at the same
+    # first stationary model, so that different seeds return the same
+    # model. With seed=None every attempt is random.
+    for attempt in range(max_stationarity_attempts):
+        if seed is None:
+            model_seed = None
+        elif attempt == 0:
+            model_seed = seed
         else:
-            tau = int(random_state.randint(1, max_lag+1))
+            model_seed = int(np.random.SeedSequence(
+                [int(seed), attempt]).generate_state(1)[0])
+        links, noises = _generate_model(model_seed)
+        if check_stationarity(links):
+            return links, noises
 
-        # Choose dependency
-        c = float(random_state.choice(dependency_coeffs))
-        if c != 0:
-            func = random_state.choice(dependency_funcs)
-            if func == 'linear':
-                func = linear
-            elif func == 'nonlinear':
-                func = nonlinear
+    raise RuntimeError(
+        "Could not generate a stationary model within "
+        "max_stationarity_attempts=%d attempts. Try different coefficient "
+        "ranges, fewer links, or a larger attempt budget." % max_stationarity_attempts)
 
-            links[j].append(((int(i), -tau), c, func))
-
-    # Now generate noise functions
-    # Either choose among pre-defined noise types or supply your own
-    class NoiseModel:
-        def __init__(self, mean=0., sigma=1.):
-            self.mean = mean
-            self.sigma = sigma
-        def gaussian(self, T):
-            # Get zero-mean unit variance gaussian distribution
-            return self.mean + self.sigma*random_state_noise.randn(T)
-        def weibull(self, T): 
-            # Get zero-mean sigma variance weibull distribution
-            a = 2
-            mean = scipy.special.gamma(1./a + 1)
-            variance = scipy.special.gamma(2./a + 1) - scipy.special.gamma(1./a + 1)**2
-            return self.mean + self.sigma*(random_state_noise.weibull(a=a, size=T) - mean)/np.sqrt(variance)
-        def uniform(self, T): 
-            # Get zero-mean sigma variance uniform distribution
-            mean = 0.5
-            variance = 1./12.
-            return self.mean + self.sigma*(random_state_noise.uniform(size=T) - mean)/np.sqrt(variance)
-
-    noises = []
-    for j in links:
-        noise_dist = random_state.choice(noise_dists)
-        noise_mean = random_state.choice(noise_means)
-        noise_sigma = random_state.choice(noise_sigmas)
-
-        if noise_dist in ['gaussian', 'weibull', 'uniform']:
-            noise = getattr(NoiseModel(mean = noise_mean, sigma = noise_sigma), noise_dist)
-        else:
-            noise = noise_dist
-        
-        noises.append(noise)
-
-    return links, noises
 
 def check_stationarity(links):
     """Returns stationarity according to a unit root test.
 
-    Assumes an at least asymptotically linear vector autoregressive process
-    without contemporaneous links.
+    Uses only the coefficients of the links and ignores their functions. It
+    is thus valid for a linear (structural) vector autoregressive process and
+    for functions that behave like the identity for large ``|x|`` (slope 1),
+    such as those of ``generate_structural_causal_process`` with
+    ``linear_tail_threshold``. For functions with another asymptotic slope it
+    misjudges the gain of a link, and for bounded functions (e.g. tanh) it can
+    report a stationary process as non-stationary. Contemporaneous links are
+    supported and reduced
+    out via the reduced form X_t = (I - A0)^{-1} (A1 X_{t-1} + ... ) + noise,
+    where A0 is the contemporaneous coefficient matrix. Note that (I - A0) is
+    guaranteed invertible whenever the contemporaneous links form a DAG (as
+    required for a valid structural causal process), since A0 is then
+    nilpotent.
 
     Parameters
     ---------
     links : dict
         Dictionary of form {0:[((0, -1), coeff, func), ...], 1:[...], ...}.
-        Also format {0:[(0, -1), ...], 1:[...], ...} is allowed.
 
     Returns
     -------
     stationary : bool
-        True if VAR process is stationary.
+        True if (structural) VAR process is stationary.
     """
 
     N = len(links)
@@ -1127,7 +1395,10 @@ def check_stationarity(links):
 
             max_lag = max(max_lag, abs(lag))
 
-    graph = np.zeros((N,N,max_lag))
+    # Contemporaneous coefficient matrix A0 (lag 0), indexed [effect, cause],
+    # and lagged coefficient matrices stacked in graph[:, :, |lag| - 1].
+    contemp_coeffs = np.zeros((N, N))
+    graph = np.zeros((N, N, max_lag))
     couplings = []
 
     for j in range(N):
@@ -1135,9 +1406,29 @@ def check_stationarity(links):
             var, lag = link_props[0]
             coeff    = link_props[1]
             coupling = link_props[2]
-            if abs(lag) > 0:
-                graph[j,var,abs(lag)-1] = coeff
+            if abs(lag) == 0:
+                contemp_coeffs[j, var] = coeff
+            else:
+                graph[j, var, abs(lag) - 1] = coeff
             couplings.append(coupling)
+
+    # Reduce the structural form to the reduced form by left-multiplying the
+    # lagged coefficient matrices with (I - A0)^{-1}. (I - A0) is invertible
+    # for any valid (acyclic) set of contemporaneous links.
+    identity_minus_contemp = np.identity(N) - contemp_coeffs
+    try:
+        inv_identity_minus_contemp = np.linalg.inv(identity_minus_contemp)
+    except np.linalg.LinAlgError:
+        raise ValueError("(I - A0) is singular; contemporaneous links must "
+                         "form a DAG (no contemporaneous cycles).")
+
+    for index in range(max_lag):
+        graph[:, :, index] = inv_identity_minus_contemp.dot(graph[:, :, index])
+
+    # A purely contemporaneous process (no lagged links) is stationary by
+    # construction, since the contemporaneous links form a DAG.
+    if max_lag == 0:
+        return True
 
     stabmat = np.zeros((N*max_lag,N*max_lag))
     index = 0
@@ -1161,41 +1452,141 @@ def check_stationarity(links):
     # else:
     #     return stationary, np.abs(eig).max()
 
-class _Logger(object):
-    """Class to append print output to a string which can be saved"""
-    def __init__(self):
-        self.terminal = sys.stdout
-        self.log = ""       # open("log.dat", "a")
 
-    def write(self, message):
-        self.terminal.write(message)
-        self.log += message  # .write(message)
+def _check_semi_stationary_links(links):
+    """Checks the format of semi-stationary links and returns N, the
+    periodicities and the maximum lag."""
+    N = len(links)
+    if sorted(links.keys()) != list(range(N)):
+        raise ValueError("links must have the keys 0, ..., N-1.")
+    omega = []
+    max_lag = 1
+    for j in range(N):
+        phases = links[j]
+        if not isinstance(phases, (list, tuple)) or len(phases) == 0 or \
+                not all(isinstance(phase, (list, tuple)) for phase in phases):
+            raise ValueError("links[%d] must be a non-empty list with one "
+                             "list of links per phase." % j)
+        omega.append(len(phases))
+        for phase in phases:
+            for link_props in phase:
+                (var, lag), coeff, func = link_props
+                if not (0 <= var < N):
+                    raise ValueError("Parent %s of variable %d is not a "
+                                     "variable." % (str((var, lag)), j))
+                if lag >= 0:
+                    raise ValueError("Only lagged links (lag < 0) are "
+                                     "allowed, not %s for variable %d."
+                                     % (str((var, lag)), j))
+                if not callable(func):
+                    raise ValueError("The function of link %s of variable %d "
+                                     "is not callable." % (str((var, lag)), j))
+                max_lag = max(max_lag, abs(lag))
+    return N, omega, max_lag
 
 
-if __name__ == '__main__':
-    
-    ## Generate some time series from a structural causal process
-    def lin_f(x): return x
-    def nonlin_f(x): return (x + 5. * x**2 * np.exp(-x**2 / 20.))
+def semi_stationary_process(links, T, noises=None, seed=None,
+                            transient=0.2):
+    """Returns a time series generated from a semi-stationary structural
+    causal process.
 
-    links, noises = generate_structural_causal_process(seed=1, noise_seed=1)
-    
-    # data, nonstat = structural_causal_process(links, seed=1,
-    #          T=10, noises=noises)
+    The mechanism of variable j changes periodically: at time step t it is
+    the mechanism of phase t mod omega_j, where omega_j is the number of
+    phases given for variable j (Gao et al., NeurIPS 2023). The returned time
+    step 0 is in phase 0 of every variable. Only lagged links are allowed.
 
-    data, nonstat = structural_causal_process_ensemble(realizations=2, ensemble_seed=0, 
-        links=links, T=2, noises=noises)
+    Parameters
+    ----------
+    links : dict
+        Dictionary of the form {j: [links_phase_0, links_phase_1, ...]} with
+        one list of links per phase, each of the form
+        [((i, -tau), coeff, func), ...] with tau >= 1 and a callable func.
+        A variable with one phase has a time-invariant mechanism.
+    T : int
+        Length of the returned time series.
+    noises : list of callables or None, optional (default: None)
+        Noise functions noise(T) of every variable. If None, standard normal
+        noise is drawn with the given seed.
+    seed : int, optional (default: None)
+        Seed of the noise if noises is None.
+    transient : float, optional (default: 0.2)
+        Fraction of T generated in addition and discarded; it is rounded up
+        to a multiple of the joint period, so that the phases of the returned
+        time steps are as stated above.
 
-    print(data)
-    print(data.shape)
+    Returns
+    -------
+    data : array of shape (T, N)
+        The time series.
+    nonvalid : bool
+        Whether the data contain NaNs or infinities. False does not prove
+        that the process is stationary; see check_semi_stationarity.
+    """
+    N, omega, max_lag = _check_semi_stationary_links(links)
+    period = 1
+    for w in omega:
+        period = period * w // math.gcd(period, w)
+    n_transient = int(math.ceil(transient * T))
+    n_transient = max(n_transient, max_lag)
+    n_transient = int(math.ceil(n_transient / period) * period)
+    T_total = T + n_transient
+
+    if noises is None:
+        rng = np.random.default_rng(seed)
+        data = rng.standard_normal((T_total, N))
+    else:
+        if len(noises) != N:
+            raise ValueError("noises must contain one function per variable.")
+        data = np.zeros((T_total, N))
+        for j in range(N):
+            data[:, j] = noises[j](T_total)
+
+    for t in range(max_lag, T_total):
+        # Time step t of the full series is returned time step
+        # t - n_transient, whose phase equals t mod omega_j since
+        # n_transient is a multiple of every omega_j.
+        for j in range(N):
+            for (var, lag), coeff, func in links[j][t % omega[j]]:
+                data[t, j] += coeff * func(data[t + lag, var])
+
+    data = data[n_transient:]
+    nonvalid = bool(np.any(np.isnan(data)) or np.any(np.isinf(data)))
+    return data, nonvalid
 
 
-    # links = {0: [((0, -1), 0.9, lin_f)],
-    #          1: [((1, -1), 0.8, lin_f), ((0, -1), 0.3, nonlin_f)],
-    #          2: [((2, -1), 0.7, lin_f), ((1, 0), -0.2, lin_f)],
-    #          }
-    # noises = [np.random.randn, np.random.randn, np.random.randn]
+def check_semi_stationarity(links):
+    """Returns whether a semi-stationary linear process is stable.
 
-    # data, nonstat = structural_causal_process(links,
-    #  T=100, noises=noises)
+    The process is a periodic vector autoregression. It is (periodically)
+    stationary if the spectral radius of the product of the companion
+    matrices over one joint period is smaller than one. Only the coefficients
+    of the links are used, as in check_stationarity: the test is valid for
+    linear functions and for functions that behave like the identity for
+    large ``|x|``.
 
+    Parameters
+    ----------
+    links : dict
+        Links in the format of semi_stationary_process.
+
+    Returns
+    -------
+    stationary : bool
+        True if the periodic process is stable.
+    """
+    N, omega, max_lag = _check_semi_stationary_links(links)
+    period = 1
+    for w in omega:
+        period = period * w // math.gcd(period, w)
+
+    dim = N * max_lag
+    monodromy = np.identity(dim)
+    for p in range(period):
+        companion = np.zeros((dim, dim))
+        for j in range(N):
+            for (var, lag), coeff, func in links[j][p % omega[j]]:
+                companion[j, (abs(lag) - 1) * N + var] += coeff
+        if max_lag > 1:
+            companion[N:, :N * (max_lag - 1)] = np.identity(N * (max_lag - 1))
+        monodromy = companion @ monodromy
+    return bool(np.all(np.abs(np.linalg.eigvals(monodromy)) < 1.))

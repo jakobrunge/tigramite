@@ -1,26 +1,27 @@
 """Tigramite causal discovery for time series."""
 
-# Authors: Wiebke Günther <wiebke.guenther@dlr.de>, Urmi Ninad, Jakob Runge <jakob@jakob-runge.com>
+# Authors: Wiebke Günther, Urmi Ninad, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
 import numpy as np
-from tigramite.pcmci import PCMCI
+from tigramite.pcmciplus import PCMCIplus
 from copy import deepcopy
 import itertools
+from tigramite._too_few_samples import reports_untestable
+from tigramite.results import discovery_run
 
-from tigramite.toymodels.context_model import _group_links
 
 
-class JPCMCIplus(PCMCI):
+class JPCMCIplus(PCMCIplus):
     r"""J-PCMCIplus causal discovery for time series datasets from multiple contexts.
         
     This class is based on the PCMCI framework as described in
-    [i]. JPCMCIplus enables causal discovery for time series data from
+    [i]_. JPCMCIplus enables causal discovery for time series data from
     different contexts, i.e. datasets, where some of the variables
     describing the context might be unobserved. The method is described
-    in detail in [ii]. See the tutorial for guidance in applying the
+    in detail in [ii]_. See the tutorial for guidance in applying the
     method.
 
     References
@@ -30,8 +31,10 @@ class JPCMCIplus(PCMCI):
        time series datasets. Sci. Adv. 5, eaau4996
        (2019) https://advances.sciencemag.org/content/5/11/eaau4996
     
-    .. [ii] W. Günther, U. Ninad, J. Runge, Causal discovery for time
-       series from multiple datasets with latent contexts. UAI 2023
+    .. [ii] W. Günther, U. Ninad, J. Runge, Causal Discovery for time
+       series from multiple datasets with latent contexts. Proceedings of
+       the Thirty-Ninth Conference on Uncertainty in Artificial
+       Intelligence, PMLR 216:766-776, 2023.
     
     Parameters
     ----------
@@ -64,20 +67,19 @@ class JPCMCIplus(PCMCI):
     observed_context_parents : dictionary or None
         Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...} containing
         the dependence of the system nodes on the observed context nodes.
-    dummy_ci_test : conditional independence test object
-        Conditional independence test used to test dependence between system nodes and dummy nodes.
-        Currently, ParCorr is used with one-hot encoded dummies.
     mode : "system_search" or "context_search" or "dummy_search" (default: "system_search")
     time_context_nodes : list
         List with entries from {0, ..., N-1} where N is the number of nodes.
         This is the list of the temporal context nodes which are assumed to be constant over the different datasets.
-    space_context_nodes :
+    space_context_nodes : list
         List with entries from {0, ..., N-1} where N is the number of nodes.
         This is the list of the spatial context nodes which are assumed to be constant over time.
-    time_dummy : int or None (default: None)
-        Node corresponding to the temporal dummy variable.
-    space_dummy : int or None (default: None)
-        Node corresponding to the spatial dummy variable.
+    time_dummy : list
+        List with the node corresponding to the temporal dummy variable
+        (empty if there is none).
+    space_dummy : list
+        List with the node corresponding to the spatial dummy variable
+        (empty if there is none).
     system_nodes : list
         List with entries from {0, ..., N-1} where N is the number of nodes.
         This is the list of the system nodes.
@@ -85,7 +87,7 @@ class JPCMCIplus(PCMCI):
 
     def __init__(self, node_classification, **kwargs):
         # Init base class
-        PCMCI.__init__(self, **kwargs)
+        PCMCIplus.__init__(self, **kwargs)
 
         self.system_nodes = self.group_nodes(node_classification, "system")
         self.time_context_nodes = self.group_nodes(node_classification, "time_context")
@@ -101,13 +103,24 @@ class JPCMCIplus(PCMCI):
         nodes = range(self.N)
         return [node for node in nodes if node_types[node] == node_type]
 
+    def _model_selection_nodes(self):
+        """Variables scored in the pc_alpha optimisation: the system nodes.
+        Context and dummy nodes get no parents in the final graph for any
+        pc_alpha, so their score terms do not depend on pc_alpha. Scoring
+        them could only break the optimisation: the one-hot components of a
+        dummy, or a context variable, that are constant after the cut-off
+        make the score -inf."""
+        return list(self.system_nodes)
+
+    @discovery_run()
+    @reports_untestable()
     def run_jpcmciplus(self,
                        contemp_collider_rule='majority',
                        link_assumptions=None,
                        tau_min=0,
                        tau_max=1,
                        pc_alpha=0.01,
-                       conflict_resolution=True,
+                       conflict_resolution='automatic',
                        reset_lagged_links=False,
                        max_conds_dim=None,
                        max_combinations=1,
@@ -117,9 +130,10 @@ class JPCMCIplus(PCMCI):
                        fdr_method='none'):
         """Runs JPCMCIplus time-lagged and contemporaneous causal discovery for time series from multiple contexts.
         
-        Method described in: W. Günther, U. Ninad, J. Runge, Causal discovery
-        for time series from multiple datasets with latent contexts. UAI
-        2023
+        Method described in: W. Günther, U. Ninad, J. Runge, Causal Discovery
+        for time series from multiple datasets with latent contexts.
+        Proceedings of the Thirty-Ninth Conference on Uncertainty in
+        Artificial Intelligence, PMLR 216:766-776, 2023.
         
         Notes
         -----
@@ -145,7 +159,7 @@ class JPCMCIplus(PCMCI):
         spatial context variable, we only have to test the contemporaneous pairs
         :math:`(C_t^j, X_t^i)`, :math:`(X_t^i, C_t^j)` for all :math:`i,j`.
         If :math:`C_t^j` and :math:`X_t^i` are conditionally independent, all lagged links between :math:`C_t^j` and
-        :math:`X^j_{t-\\tau}` are also removed for all :math:`\\tau`.
+        :math:`X^i_{t-\\tau}` are also removed for all :math:`\\tau`.
 
         3.  **Perform MCI tests on all system-dummy pairs conditional on the superset of lagged links, the discovered
         contemporaneous context adjacencies, as well as on subsets of contemporaneous system links**, i.e. test
@@ -153,21 +167,21 @@ class JPCMCIplus(PCMCI):
 
         .. math:: D \\perp X_t^j | \\mathbf{S}, \\hat{\\mathcal{B}}^C_t(X_t^j),
 
-        where :math:`\\mathbf{S} \\subset \\mathcal{A}_t(X_t^i)` and :math:`\\hat{\\mathcal{B}}^C_t(X_t^j)`
+        where :math:`\\mathbf{S} \\subset \\mathcal{A}_t(X_t^j)` and :math:`\\hat{\\mathcal{B}}^C_t(X_t^j)`
         are the lagged and contextual adjacencies found in the previous step.
-        If :math:`D` and :math:`X_t^j` are found to be conditionally independence, links between :math:`D` and
+        If :math:`D` and :math:`X_t^j` are found to be conditionally independent, links between :math:`D` and
         :math:`X^j_{t-\\tau}` are removed for all :math:`\\tau`.
-        By assumption context node is the parent in all system-context links.
+        By assumption the context node is the parent in all system-context links.
 
-        4.  Finally, we **perform  MCI tests on all system pairs conditional on discovered lagged, context and dummy
+        4.  Finally, we **perform MCI tests on all system pairs conditional on discovered lagged, context and dummy
         adjacencies, as well as on subsets of contemporaneous system links** and **orientation phase**. In more detail,
-        we perform MCI test for pairs :math:`((X^j_{t-\\tau}, X_t^i))_{\\tau > 0}`, :math:`(X_t^i, X_t^j)` for all
+        we perform MCI tests for pairs :math:`((X^j_{t-\\tau}, X_t^i))_{\\tau > 0}`, :math:`(X_t^i, X_t^j)` for all
         :math:`i, j`, i.e.
 
         .. math:: X^i_{t-\\tau} \\perp X_t^j | \\mathbf{S}, \\hat{\\mathcal{B}}^{CD}_t(X_t^j)
-                    \\setminus \\{ X_{t-\\tau}^i \\},\\hat{\\mathcal{B}}^{CD}_t(X_{t-\\tau}^i)
+                    \\setminus \\{ X_{t-\\tau}^i \\},\\hat{\\mathcal{B}}^{CD}_{t-\\tau}(X_{t-\\tau}^i)
 
-        where :math:`\\mathbf{S} \\subset \\mathcal{A}_t(X_t^i)` and :math:`\\hat{\\mathcal{B}}^{CD}_t(X_t^j)`
+        where :math:`\\mathbf{S} \\subset \\mathcal{A}_t(X_t^j)` and :math:`\\hat{\\mathcal{B}}^{CD}_t(X_t^j)`
         are the lagged, contextual, and dummy adjacencies found in the previous steps.
         Finally, all remaining edges (without expert knowledge) are oriented using the PCMCI+ orientation phase while
         making use of all triples involving one context or dummy variable and two system variables as in the non-time
@@ -189,8 +203,9 @@ class JPCMCIplus(PCMCI):
             implies that a directed link from i to j at lag 0 must exist.
             Valid link types are 'o-o', '-->', '<--'. In addition, the middle
             mark can be '?' instead of '-'. Then '-?>' implies that this link
-            may not exist, but if it exists, its orientation is '-->'. Link
-            assumptions need to be consistent, i.e., graph[i,j,0] = '-->'
+            may not exist, but if it exists, its orientation is '-->'. Lagged
+            links point forward in time: '<--' and '<?-' are invalid for
+            them. Link assumptions need to be consistent, i.e., graph[i,j,0] = '-->'
             requires graph[j,i,0] = '<--' and acyclicity must hold. If a link
             does not appear in the dictionary, it is assumed absent. That is,
             if link_assumptions is not None, then all links have to be specified
@@ -198,19 +213,47 @@ class JPCMCIplus(PCMCI):
         tau_min : int, optional (default: 0)
             Minimum time lag to test.
         tau_max : int, optional (default: 1)
-            Maximum time lag. Must be larger or equal to tau_min.
+            Maximum time lag. Must be larger than or equal to tau_min.
         pc_alpha : float or list of floats, default: 0.01
             Significance level in algorithm. If a list or None is passed, the
             pc_alpha level is optimized for every graph across the given
             pc_alpha values ([0.001, 0.005, 0.01, 0.025, 0.05] for None) using
-            the score computed in cond_ind_test.get_model_selection_criterion().
+            the score computed in cond_ind_test.get_model_selection_criterion()
+            (BIC by default, see run_optimize_alpha_of).
         contemp_collider_rule : {'majority', 'conservative', 'none'}
             Rule for collider phase to use. See the paper for details. Only
             'majority' and 'conservative' lead to an order-independent
-            algorithm.
-        conflict_resolution : bool, optional (default: True)
-            Whether to mark conflicts in orientation rules. Only for True
-            this leads to an order-independent algorithm.
+            algorithm. 'none' decides with the separating sets of the
+            skeleton phase and runs no tests. A pair that link_assumptions
+            declare as absent was never tested and has no separating set:
+            with 'none', an unshielded triple over such a pair is left
+            unoriented (it is listed in ambiguous_triples).
+        conflict_resolution : bool or str, optional (default: 'automatic')
+            How to handle contradictory orientations of contemporaneous
+            links, which can arise from finite-sample errors or violated
+            assumptions. For True, conflicting links are marked 'x-x' (as in
+            Runge, 2020). For 'automatic', conflicts are resolved by
+            reliability: orientations are committed in decreasing order of
+            confidence, and a less reliable orientation never overrides a more
+            reliable one (the ordering principle of BCCD, Claassen & Heskes,
+            2012). The confidence of a collider arrowhead is the largest p-value
+            among the accepted separating sets that exclude the middle node,
+            i.e., its strongest separation (the collider ordering of PC-Max,
+            Ramsey, 2016). An orientation by rules R1-R4 inherits the smallest
+            confidence among its premise arrowheads; lagged arrowheads are
+            certain by time order. No additional tests are run. With the
+            'majority' or 'conservative' collider rule, both True and
+            'automatic' are independent of the order of the variables. With a
+            conditional independence oracle no conflicts arise, so both return
+            the same graph. Two contradictory orientations of exactly equal
+            confidence are marked 'x-x'; in practice these are rule conclusions
+            whose premises are all lagged. With significance='fixed_thres' all
+            p-values are 0 or 1, so collider confidences tie and collider
+            conflicts are marked 'x-x' as for True. 'automatic' requires
+            contemp_collider_rule in {'majority', 'conservative'}; with
+            contemp_collider_rule='none' a warning is issued and True is used
+            instead. For False, the first applicable rule wins, which is not
+            order independent.
         reset_lagged_links : bool, optional (default: False)
             Restricts the detection of lagged causal links in Step 2 to the
             significant adjacencies found in the PC1 algorithm in Step 1. For
@@ -218,8 +261,10 @@ class JPCMCIplus(PCMCI):
             detection power for lagged links, but also leads to larger
             runtimes.
         max_conds_dim : int, optional (default: None)
-            Maximum number of conditions to test. If None is passed, this number
-            is unrestricted.
+            Maximum number of conditions to test. If None is passed, this
+            number is unrestricted. It limits the conditioning sets of the
+            skeleton phase and the subsets of the adjacencies that the
+            collider rules 'majority' and 'conservative' test.
         max_combinations : int, optional (default: 1)
             Maximum number of combinations of conditions of current cardinality
             to test. Defaults to 1 for PC_1 algorithm. For original PC algorithm
@@ -234,8 +279,8 @@ class JPCMCIplus(PCMCI):
             Maximum number of lagged conditions of X when X is lagged in MCI
             tests. If None is passed, this number is equal to max_conds_px.
         fdr_method : str, optional (default: 'none')
-            Correction method, default is Benjamini-Hochberg False Discovery
-            Rate method.
+            Correction method, currently implemented is Benjamini-Hochberg
+            False Discovery Rate method ('fdr_bh').
         Returns
         -------
         graph : array of shape [N, N, tau_max+1]
@@ -244,12 +289,18 @@ class JPCMCIplus(PCMCI):
             Estimated matrix of test statistic values regarding adjacencies.
         p_matrix : array of shape [N, N, tau_max+1]
             Estimated matrix of p-values regarding adjacencies.
-        sepset : dictionary
+        sepsets : dictionary
             Separating sets. See paper for details.
         ambiguous_triples : list
-            List of ambiguous triples, only relevant for 'majority' and
-            'conservative' rules, see paper for details.
+            List of ambiguous triples. For the 'majority' and 'conservative'
+            rules see the paper for details; for 'none' the unshielded
+            triples over a pair that link_assumptions declare as absent.
+        conf_matrix : None
+            No confidence intervals are estimated.
         """
+        conflict_resolution = self._resolve_conflict_resolution(
+            contemp_collider_rule, conflict_resolution)
+
         observed_context_nodes = self.time_context_nodes + self.space_context_nodes
 
         # initialize / clean link_assumptions
@@ -271,12 +322,15 @@ class JPCMCIplus(PCMCI):
 
         # Check if pc_alpha is chosen to optimize over a list
         if pc_alpha is None or isinstance(pc_alpha, (list, tuple, np.ndarray)):
-            # Call optimizer wrapper around run_pcmciplus()
-            return self._optimize_pcmciplus_alpha(
+            # Call the method-agnostic optimizer wrapper around
+            # run_jpcmciplus() (previously the PCMCI+ optimizer was used here,
+            # which re-ran plain PCMCI+ instead of J-PCMCI+ for each pc_alpha).
+            return self.run_optimize_alpha_of(
+                method='run_jpcmciplus',
+                pc_alpha=pc_alpha,
+                tau_max=tau_max,
                 link_assumptions=link_assumptions,
                 tau_min=tau_min,
-                tau_max=tau_max,
-                pc_alpha=pc_alpha,
                 contemp_collider_rule=contemp_collider_rule,
                 conflict_resolution=conflict_resolution,
                 reset_lagged_links=reset_lagged_links,
@@ -293,7 +347,7 @@ class JPCMCIplus(PCMCI):
         # Check the limits on tau
         self._check_tau_limits(tau_min, tau_max)
 
-        # Step 0 and 1:
+        # Steps 1 and 2:
         context_results = self.discover_lagged_context_system_links(
             _link_assumptions,
             tau_min=tau_min,
@@ -320,7 +374,7 @@ class JPCMCIplus(PCMCI):
         #     print("\nDiscovered observed context parents: ", context_results['parents'])
 
         if len(self.time_dummy) > 0 or len(self.space_dummy) > 0:
-            # step 2:
+            # step 3:
             dummy_system_results = self.discover_dummy_system_links(
                 _link_assumptions,
                 ctxt_res,
@@ -343,7 +397,7 @@ class JPCMCIplus(PCMCI):
         # if self.verbosity > 0:
         #     print("Discovered dummy parents: ", self.dummy_parents)
 
-        # step 3:
+        # step 4:
         self.mode = "system_search"
 
         lagged_context_dummy_parents = {
@@ -356,7 +410,7 @@ class JPCMCIplus(PCMCI):
 
         dummy_system_results_copy = deepcopy(dummy_system_results)
 
-        # step 4:
+        # step 4, skeleton phase:
         system_skeleton_results = self.discover_system_system_links(link_assumptions=_link_assumptions,
                                                                     lagged_context_dummy_parents=lagged_context_dummy_parents,
                                                                     tau_min=tau_min,
@@ -369,16 +423,40 @@ class JPCMCIplus(PCMCI):
                                                                     max_conds_px_lagged=max_conds_px_lagged,
                                                                     fdr_method=fdr_method)
 
+        # Separating sets of all steps. A pair with an observed context node
+        # is tested in step 1 and a pair with a dummy node in step 2; the
+        # skeleton of step 4 only tests the pairs of system nodes and holds
+        # no separating sets for the others. (contemp_collider_rule='none'
+        # decides with the separating sets; with those of step 4 alone it
+        # took every pair of a context or dummy node and a system node for
+        # separated by the empty set.)
+        sepsets = system_skeleton_results['sepsets']
+        dummy_nodes = set(self.time_dummy + self.space_dummy)
+        context_nodes = set(observed_context_nodes)
+        for pair, sepset in context_results['sepsets'].items():
+            (i, _), j = pair
+            if (i in context_nodes or j in context_nodes) and pair in sepsets:
+                sepsets[pair] = list(sepset)
+        if len(dummy_nodes) > 0:
+            for pair, sepset in dummy_system_results['sepsets'].items():
+                (i, _), j = pair
+                if (i in dummy_nodes or j in dummy_nodes) and pair in sepsets:
+                    sepsets[pair] = list(sepset)
+
         # orientation phase
         colliders_step_results = self._pcmciplus_collider_phase(
-            system_skeleton_results['graph'], system_skeleton_results['sepsets'],
+            system_skeleton_results['graph'], sepsets,
             lagged_context_dummy_parents, pc_alpha,
             tau_min, tau_max, max_conds_py, max_conds_px, max_conds_px_lagged,
-            conflict_resolution, contemp_collider_rule)
+            conflict_resolution, contemp_collider_rule,
+            link_assumptions=self._set_link_assumptions(_link_assumptions, tau_min, tau_max),
+            max_conds_dim=max_conds_dim)
 
         final_graph = self._pcmciplus_rule_orientation_phase(colliders_step_results['graph'],
                                                              colliders_step_results['ambiguous_triples'],
-                                                             conflict_resolution)
+                                                             conflict_resolution,
+                                                             link_reliability=colliders_step_results.get(
+                                                                 'link_reliability'))
 
         # add context-system and dummy-system values and pvalues back in (lost because of link_assumption)
         for c in observed_context_nodes + self.time_dummy + self.space_dummy:
@@ -412,7 +490,20 @@ class JPCMCIplus(PCMCI):
 
     def assume_exogenous_context(self, link_assumptions, observed_context_nodes):
         """Helper function to amend the link_assumptions to ensure that all context-system links are oriented
-        such that the context variable is the parent."""
+        such that the context variable is the parent.
+
+        Parameters
+        ----------
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. Valid link types are 'o-o', '-->', '<--', and
+            the same with '?' as middle mark. If a link does not appear in the
+            dictionary, it is assumed absent. Lagged links point forward in
+            time: '<--' and '<?-' are invalid for them.
+        observed_context_nodes : list of int
+            Indices of the observed (time and space) context nodes.
+
+        """
         for j in link_assumptions:
             if j in self.system_nodes:
                 for link in link_assumptions[j]:
@@ -428,6 +519,18 @@ class JPCMCIplus(PCMCI):
             * remove any lagged links to dummy, and space_context (not to observed time context)
             * and system - context links where context is the child
             * and any links between spatial and temporal context
+
+        Parameters
+        ----------
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. Valid link types are 'o-o', '-->', '<--', and
+            the same with '?' as middle mark. If a link does not appear in the
+            dictionary, it is assumed absent. Lagged links point forward in
+            time: '<--' and '<?-' are invalid for them.
+        tau_max : int
+            Maximum time lag.
+
         """
         for node in self.time_dummy + self.space_dummy:
             link_assumptions[node] = {}
@@ -462,7 +565,19 @@ class JPCMCIplus(PCMCI):
         return link_assumptions_wo_dummy
 
     def add_found_context_link_assumptions(self, link_assumptions, tau_max):
-        """Helper function to add discovered links between system and observed context nodes to link_assumptions."""
+        """Helper function to add discovered links between system and observed context nodes to link_assumptions.
+
+        Parameters
+        ----------
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. Valid link types are 'o-o', '-->', '<--', and
+            the same with '?' as middle mark. If a link does not appear in the
+            dictionary, it is assumed absent. Lagged links point forward in
+            time: '<--' and '<?-' are invalid for them.
+        tau_max : int
+            Maximum time lag.
+        """
         link_assumptions_dummy = deepcopy(link_assumptions)
 
         for c in self.space_context_nodes + self.time_context_nodes:
@@ -474,11 +589,36 @@ class JPCMCIplus(PCMCI):
                         link_assumptions_dummy[j].pop((c, -lag), None)
             link_assumptions_dummy[j].update({parent: '-->' for parent in self.observed_context_parents[j]})
 
+        # Contemporaneous context-context adjacencies found in step 1 appear
+        # symmetrically in observed_context_parents (a in parents of b and
+        # b in parents of a), which would yield '-->' in both directions and
+        # violate the link-assumption consistency check. Their orientation is
+        # unknown and irrelevant for the dummy-system search, so mark them
+        # as unoriented (see issue #503).
+        context_nodes = set(self.time_context_nodes + self.space_context_nodes)
+        for j in context_nodes:
+            for (c, lag) in list(link_assumptions_dummy[j]):
+                if lag == 0 and c in context_nodes and (j, 0) in link_assumptions_dummy[c]:
+                    link_assumptions_dummy[j][(c, 0)] = 'o-o'
+                    link_assumptions_dummy[c][(j, 0)] = 'o-o'
+
         return link_assumptions_dummy
 
     def clean_system_link_assumptions(self, link_assumptions, tau_max):
         """Helper function to remove any links to dummy and observed context nodes from link_assumptions.
             Add discovered links to contextual parents (from steps 1 and 2) to the link_assumptions.
+
+        Parameters
+        ----------
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. Valid link types are 'o-o', '-->', '<--', and
+            the same with '?' as middle mark. If a link does not appear in the
+            dictionary, it is assumed absent. Lagged links point forward in
+            time: '<--' and '<?-' are invalid for them.
+        tau_max : int
+            Maximum time lag.
+
         """
         dummy_vars = self.time_dummy + self.space_dummy
         observed_context_nodes = self.time_context_nodes + self.space_context_nodes
@@ -510,10 +650,51 @@ class JPCMCIplus(PCMCI):
                                              max_conds_px_lagged=None,
                                              fdr_method='none'):
         """
-        Step 1 of JPCMCIplus, i.e. discovery of links between observed context nodes and system nodes through an
+        Steps 1 and 2 of JPCMCIplus, i.e. discovery of links between observed context nodes and system nodes through an
         application of the skeleton phase of PCMCIplus to this subset of nodes (observed context nodes and system
         nodes).
         See run_jpcmciplus for a description of the parameters.
+
+        Parameters
+        ----------
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. Valid link types are 'o-o', '-->', '<--', and
+            the same with '?' as middle mark. If a link does not appear in the
+            dictionary, it is assumed absent. Lagged links point forward in
+            time: '<--' and '<?-' are invalid for them.
+        tau_min : int, optional (default: 0)
+            Minimum time lag to test.
+        tau_max : int, optional (default: 1)
+            Maximum time lag. Must be larger than or equal to tau_min.
+        pc_alpha : float, optional (default: 0.01)
+            Significance level in algorithm.
+        reset_lagged_links : bool, optional (default: False)
+            Restricts the detection of lagged causal links in Step 2 to the
+            significant adjacencies found in the PC1 algorithm in Step 1. For
+            True, *all* lagged links are considered again, which improves
+            detection power for lagged links, but also leads to larger
+            runtimes.
+        max_conds_dim : int, optional (default: None)
+            Maximum number of conditions to test. If None is passed, this number
+            is unrestricted.
+        max_combinations : int, optional (default: 1)
+            Maximum number of combinations of conditions of current cardinality
+            to test. Defaults to 1 for PC_1 algorithm. For original PC algorithm
+            a larger number, such as 10, can be used.
+        max_conds_py : int, optional (default: None)
+            Maximum number of lagged conditions of Y to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px : int, optional (default: None)
+            Maximum number of lagged conditions of X to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px_lagged : int, optional (default: None)
+            Maximum number of lagged conditions of X when X is lagged in MCI
+            tests. If None is passed, this number is equal to max_conds_px.
+        fdr_method : str, optional (default: 'none')
+            Correction method, currently implemented is Benjamini-Hochberg
+            False Discovery Rate method ('fdr_bh').
+
 
         Returns
         -------
@@ -523,9 +704,11 @@ class JPCMCIplus(PCMCI):
             Estimated matrix of test statistic values regarding adjacencies.
         p_matrix : array of shape [N, N, tau_max+1]
             Estimated matrix of p-values regarding adjacencies.
+        sepsets : dictionary
+            Separating sets.
         parents : dictionary
             Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...} containing
-            the estimated context parents of the system nodes.
+            the estimated context parents of the system and context nodes.
         lagged_parents : dictionary
             Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...} containing
             the conditioning-parents estimated with PC algorithm.
@@ -539,11 +722,11 @@ class JPCMCIplus(PCMCI):
         _link_assumptions_wo_dummy = self.remove_dummy_link_assumptions(link_assumptions)
         _int_link_assumptions = self._set_link_assumptions(_link_assumptions_wo_dummy, tau_min, tau_max)
 
-        # Step 1: Get a superset of lagged parents from run_pc_stable
+        # Step 1: Get a superset of lagged parents from run_pc1_phase
         if self.verbosity > 0:
             print("\n##\n## J-PCMCI+ Step 1: Selecting lagged conditioning sets\n##")
 
-        lagged_parents = self.run_pc_stable(link_assumptions=link_assumptions,
+        lagged_parents = self.run_pc1_phase(link_assumptions=link_assumptions,
                                             tau_min=tau_min,
                                             tau_max=tau_max,
                                             pc_alpha=pc_alpha,
@@ -580,6 +763,7 @@ class JPCMCIplus(PCMCI):
 
         return_dict = {'graph': skeleton_results['graph'], 'p_matrix': skeleton_results['p_matrix'],
                        'val_matrix': skeleton_results['val_matrix'],
+                       'sepsets': skeleton_results['sepsets'],
                        'parents': context_parents, 'lagged_parents': lagged_parents}
 
         # Print the results
@@ -601,7 +785,7 @@ class JPCMCIplus(PCMCI):
                                     max_conds_px_lagged=None,
                                     fdr_method='none'):
         """
-        Step 2 of JPCMCIplus, i.e. discovery of links between observed (time and space) dummy nodes and system nodes
+        Step 3 of JPCMCIplus, i.e. discovery of links between (time and space) dummy nodes and system nodes
         through an application of the skeleton phase of PCMCIplus to this subset of nodes (dummy nodes and
         system nodes).
         See run_jpcmciplus for a description of the parameters.
@@ -609,11 +793,52 @@ class JPCMCIplus(PCMCI):
         Parameters
         ----------
         context_system_results : dictionary
-            Output of discover_lagged_and_context_system_links, i.e. lagged and context parents together with the
+            Output of discover_lagged_context_system_links, i.e. lagged and context parents together with the
             corresponding estimated test statistic values regarding adjacencies.
         lagged_parents : dictionary
             Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...} containing the conditioning-parents
             estimated with PC algorithm.
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. This initializes the graph with entries
+            graph[i,j,tau] = link_type. For example, graph[i,j,0] = '-->'
+            implies that a directed link from i to j at lag 0 must exist.
+            Valid link types are 'o-o', '-->', '<--'. In addition, the middle
+            mark can be '?' instead of '-'. Then '-?>' implies that this link
+            may not exist, but if it exists, its orientation is '-->'. Lagged
+            links point forward in time: '<--' and '<?-' are invalid for
+            them. Link assumptions need to be consistent, i.e., graph[i,j,0] = '-->'
+            requires graph[j,i,0] = '<--' and acyclicity must hold. If a link
+            does not appear in the dictionary, it is assumed absent. That is,
+            if link_assumptions is not None, then all links have to be specified
+            or the links are assumed absent.
+        tau_min : int, optional (default: 0)
+            Minimum time lag to test.
+        tau_max : int, optional (default: 1)
+            Maximum time lag. Must be larger than or equal to tau_min.
+        pc_alpha : float, optional (default: 0.01)
+            Significance level in algorithm.
+        reset_lagged_links : bool, optional (default: False)
+            Restricts the detection of lagged causal links in Step 2 to the
+            significant adjacencies found in the PC1 algorithm in Step 1. For
+            True, *all* lagged links are considered again, which improves
+            detection power for lagged links, but also leads to larger
+            runtimes.
+        max_conds_dim : int, optional (default: None)
+            Maximum number of conditions to test. If None is passed, this number
+            is unrestricted.
+        max_conds_py : int, optional (default: None)
+            Maximum number of lagged conditions of Y to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px : int, optional (default: None)
+            Maximum number of lagged conditions of X to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px_lagged : int, optional (default: None)
+            Maximum number of lagged conditions of X when X is lagged in MCI
+            tests. If None is passed, this number is equal to max_conds_px.
+        fdr_method : str, optional (default: 'none')
+            Correction method, currently implemented is Benjamini-Hochberg
+            False Discovery Rate method ('fdr_bh').
 
         Returns
         -------
@@ -623,6 +848,8 @@ class JPCMCIplus(PCMCI):
             Estimated matrix of test statistic values regarding adjacencies.
         p_matrix : array of shape [N, N, tau_max+1]
             Estimated matrix of p-values regarding adjacencies.
+        sepsets : dictionary
+            Separating sets.
         parents : dictionary
             Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...} containing
             the estimated dummy parents of the system nodes.
@@ -670,7 +897,8 @@ class JPCMCIplus(PCMCI):
                     skeleton_results_dummy['p_matrix'][j, context_node, k] = p_matrix[j, context_node, k]
 
         return_dict = {'graph': skeleton_results_dummy['graph'], 'p_matrix': skeleton_results_dummy['p_matrix'],
-                       'val_matrix': skeleton_results_dummy['val_matrix'], 'parents': dummy_parents}
+                       'val_matrix': skeleton_results_dummy['val_matrix'],
+                       'sepsets': skeleton_results_dummy['sepsets'], 'parents': dummy_parents}
 
         # Print the results
         if self.verbosity > 0:
@@ -690,8 +918,9 @@ class JPCMCIplus(PCMCI):
                                      fdr_method='none'
                                      ):
         """
-        Step 4 of JPCMCIplus and orientation phase, i.e. discovery of links between system nodes given the knowledge
-        about their context parents through an application of PCMCIplus to this subset of nodes (system nodes).
+        Skeleton phase of step 4 of JPCMCIplus, i.e. discovery of links between system nodes given the knowledge
+        about their context parents through an application of the skeleton phase of PCMCIplus to this subset of
+        nodes (system nodes). The orientation phase is run in run_jpcmciplus.
         See run_jpcmciplus for a description of the other parameters.
 
 
@@ -699,25 +928,64 @@ class JPCMCIplus(PCMCI):
         ----------
         lagged_context_dummy_parents : dictionary
             Dictionary containing lagged and (dummy and observed) context parents of the system nodes estimated during
-            step 1 and step 2 of J-PCMCI+.
+            steps 1 to 3 of J-PCMCI+.
+        link_assumptions : dict
+            Dictionary of form {j:{(i, -tau): link_type, ...}, ...} specifying
+            assumptions about links. This initializes the graph with entries
+            graph[i,j,tau] = link_type. For example, graph[i,j,0] = '-->'
+            implies that a directed link from i to j at lag 0 must exist.
+            Valid link types are 'o-o', '-->', '<--'. In addition, the middle
+            mark can be '?' instead of '-'. Then '-?>' implies that this link
+            may not exist, but if it exists, its orientation is '-->'. Lagged
+            links point forward in time: '<--' and '<?-' are invalid for
+            them. Link assumptions need to be consistent, i.e., graph[i,j,0] = '-->'
+            requires graph[j,i,0] = '<--' and acyclicity must hold. If a link
+            does not appear in the dictionary, it is assumed absent. That is,
+            if link_assumptions is not None, then all links have to be specified
+            or the links are assumed absent.
+        tau_min : int, optional (default: 0)
+            Minimum time lag to test.
+        tau_max : int, optional (default: 1)
+            Maximum time lag. Must be larger than or equal to tau_min.
+        pc_alpha : float, optional (default: 0.01)
+            Significance level in algorithm.
+        reset_lagged_links : bool, optional (default: False)
+            Restricts the detection of lagged causal links in Step 2 to the
+            significant adjacencies found in the PC1 algorithm in Step 1. For
+            True, *all* lagged links are considered again, which improves
+            detection power for lagged links, but also leads to larger
+            runtimes.
+        max_conds_dim : int, optional (default: None)
+            Maximum number of conditions to test. If None is passed, this number
+            is unrestricted.
+        max_conds_py : int, optional (default: None)
+            Maximum number of lagged conditions of Y to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px : int, optional (default: None)
+            Maximum number of lagged conditions of X to use in MCI tests. If
+            None is passed, this number is unrestricted.
+        max_conds_px_lagged : int, optional (default: None)
+            Maximum number of lagged conditions of X when X is lagged in MCI
+            tests. If None is passed, this number is equal to max_conds_px.
+        fdr_method : str, optional (default: 'none')
+            Correction method, currently implemented is Benjamini-Hochberg
+            False Discovery Rate method ('fdr_bh').
 
         Returns
         -------
         graph : array of shape [N, N, tau_max+1]
-            Resulting causal graph, see description above for interpretation.
+            Skeleton graph after the skeleton phase (not yet oriented).
         val_matrix : array of shape [N, N, tau_max+1]
             Estimated matrix of test statistic values regarding adjacencies.
         p_matrix : array of shape [N, N, tau_max+1]
             Estimated matrix of p-values regarding adjacencies.
-        sepset : dictionary
+        sepsets : dictionary
             Separating sets. See paper for details.
-        ambiguous_triples : list
-            List of ambiguous triples, only relevant for 'majority' and
-            'conservative' rules, see paper for details.
         """
         self.mode = "system_search"
 
-        # Get the parents from run_pc_stable only on the system links
+        # Restrict the link assumptions to the system links and add the
+        # found context and dummy parents
         system_links = self.clean_system_link_assumptions(link_assumptions, tau_max)
         # Set the selected links
         _int_link_assumptions = self._set_link_assumptions(system_links, tau_min, tau_max)
@@ -739,8 +1007,8 @@ class JPCMCIplus(PCMCI):
 
     def _remaining_pairs(self, graph, adjt, tau_min, tau_max, p):
         """Helper function returning the remaining pairs that still need to be
-        tested depending on the JPCMCIplus step, i.e. discovery of context-system links (step 1),
-        dummy-context links (step 2) or system-system links in which case the function of the parent class is called.
+        tested depending on the JPCMCIplus step, i.e. discovery of context-system links (step 2),
+        dummy-system links (step 3) or system-system links in which case the function of the parent class is called.
         """
         all_context_nodes = self.time_context_nodes + self.space_context_nodes
         if self.mode == "context_search":
@@ -775,9 +1043,10 @@ class JPCMCIplus(PCMCI):
     def _run_pcalg_test(self, graph, i, abstau, j, S, lagged_parents, max_conds_py,
                         max_conds_px, max_conds_px_lagged, tau_max, alpha_or_thres=None):
         """MCI conditional independence tests within PCMCIplus or PC algorithm. Depending on the JPCMCIplus step
-        the setup is adapted slightly. During the discovery of dummy-system links (step 2) we are using
-        the dummy_ci_test and condition on the parents found during step 1; during the discovery of system-system links
-        (step 3) we are conditioning on the found contextual parents.
+        the setup is adapted slightly. During the discovery of dummy-system links (step 3) we
+        condition on the context parents found during step 2; during the discovery of system-system links
+        (step 4) we are conditioning on the found context and dummy parents.
+
         Parameters
         ----------
         graph : array
@@ -801,6 +1070,10 @@ class JPCMCIplus(PCMCI):
             tests. If None is passed, this number is equal to max_conds_px.
         tau_max : int
             Maximum time lag.
+        alpha_or_thres : float, optional (default: None)
+            Significance level (or threshold for significance='fixed_thres')
+            passed to the conditional independence test.
+
         Returns
         -------
         val : float
@@ -812,155 +1085,18 @@ class JPCMCIplus(PCMCI):
         """
 
         if self.mode == 'dummy_search':
-            # during discovery of dummy-system links we condition on the found contextual parents from step 1.
+            # during discovery of dummy-system links we condition on the found contextual parents from step 2.
             cond = list(S) + self.observed_context_parents[j]
-            cond = list(dict.fromkeys(cond))  # remove overlapps
+            cond = list(dict.fromkeys(cond))  # remove overlaps
             return super()._run_pcalg_test(graph, i, abstau, j, cond, lagged_parents, max_conds_py,
                                            max_conds_px, max_conds_px_lagged, tau_max, alpha_or_thres)
 
         elif self.mode == 'system_search':
             # during discovery of system-system links we are conditioning on the found contextual parents
             cond = list(S) + self.dummy_parents[j] + self.observed_context_parents[j]
-            cond = list(dict.fromkeys(cond))  # remove overlapps
+            cond = list(dict.fromkeys(cond))  # remove overlaps
             return super()._run_pcalg_test(graph, i, abstau, j, cond, lagged_parents, max_conds_py,
                                            max_conds_px, max_conds_px_lagged, tau_max, alpha_or_thres)
         else:
             return super()._run_pcalg_test(graph, i, abstau, j, S, lagged_parents, max_conds_py,
                                            max_conds_px, max_conds_px_lagged, tau_max, alpha_or_thres)
-
-if __name__ == '__main__':
-    # Imports
-    from numpy.random import SeedSequence, default_rng
-
-    import tigramite
-    from tigramite.toymodels import structural_causal_processes as toys
-    from tigramite.toymodels.context_model import ContextModel
-    # from tigramite.jpcmciplus import JPCMCIplus
-    from tigramite.independence_tests.parcorr_mult import ParCorrMult
-    import tigramite.data_processing as pp
-    import tigramite.plotting as tp
-
-
-    # Set seeds for reproducibility
-    ss = SeedSequence(12345)
-    child_seeds = ss.spawn(2)
-
-    model_seed = child_seeds[0]
-    context_seed = child_seeds[1]
-
-    random_state = np.random.default_rng(model_seed)
-
-    # Choose the time series length and number of spatial contexts
-    T = 100
-    nb_domains = 50
-
-    transient_fraction=0.2
-    tau_max = 2
-    frac_observed = 0.5
-
-    # Specify the model
-    def lin(x): return x
-
-    links = {0: [((0, -1), 0.3, lin), ((3, -1), 0.7, lin), ((4, 0), 0.9, lin)],
-             1: [((1, -1), 0.4, lin), ((3, -1), 0.8, lin)],
-             2: [((2, -1), 0.3, lin), ((1, 0), -0.5, lin), ((4, 0), 0.5, lin), ((5, 0), 0.6, lin)] ,
-             3: [], 
-             4: [], 
-             5: []
-                }
-
-    # Specify which node is a context node via node_type (can be "system", "time_context", or "space_context")
-    node_classification = {
-        0: "system",
-        1: "system",
-        2: "system",
-        3: "time_context",
-        4: "time_context",
-        5: "space_context"
-    }
-
-    # Specify dynamical noise term distributions, here unit variance Gaussians
-    #random_state = np.random.RandomState(seed)
-    noises = [random_state.standard_normal for j in range(6)]
-
-    contextmodel = ContextModel(links=links, node_classification=node_classification,
-                                noises=noises, 
-                                seed=context_seed)
-
-    data_ens, nonstationary = contextmodel.generate_data(nb_domains, T)
-
-    assert not nonstationary
-
-    system_indices = [0,1,2]
-    # decide which context variables should be latent, and which are observed
-    observed_indices_time = [4]
-    latent_indices_time = [3]
-
-    observed_indices_space = [5]
-    latent_indices_space = []
-
-    # all system variables are also observed, thus we get the following observed data
-    observed_indices = system_indices + observed_indices_time + observed_indices_space
-    data_observed = {key: data_ens[key][:,observed_indices] for key in data_ens}
-
-
-    # Add one-hot-encoding of time-steps and dataset index to the observational data. 
-    # These are the values of the time and space dummy variables.
-    dummy_data_time = np.identity(T)
-
-    data_dict = {}
-    for i in range(nb_domains):
-        dummy_data_space = np.zeros((T, nb_domains))
-        dummy_data_space[:, i] = 1.
-        data_dict[i] = np.hstack((data_observed[i], dummy_data_time, dummy_data_space))
-
-    # Define vector-valued variables including dummy variables as well as observed (system and context) variables
-    nb_observed_context_nodes = len(observed_indices_time) + len(observed_indices_space)
-    N = len(system_indices)
-    process_vars = system_indices
-    observed_temporal_context_nodes = list(range(N, N + len(observed_indices_time)))
-    observed_spatial_context_nodes = list(range(N + len(observed_indices_time), 
-                                                N + len(observed_indices_time) + len(observed_indices_space)))
-    time_dummy_index = N + nb_observed_context_nodes
-    space_dummy_index = N + nb_observed_context_nodes + 1
-    time_dummy = list(range(time_dummy_index, time_dummy_index + T))
-    space_dummy = list(range(time_dummy_index + T, time_dummy_index + T + nb_domains))
-
-    vector_vars = {i: [(i, 0)] for i in process_vars + observed_temporal_context_nodes + observed_spatial_context_nodes}
-    vector_vars[time_dummy_index] = [(i, 0) for i in time_dummy]
-    vector_vars[space_dummy_index] = [(i, 0) for i in space_dummy]
-
-    # Name all the variables and initialize the dataframe object
-    # Be careful to use analysis_mode = 'multiple'
-    sys_var_names = ['X_' + str(i) for i in process_vars]
-    context_var_names = ['t-C_'+str(i) for i in observed_indices_time] + ['s-C_'+str(i) for i in observed_indices_space]
-    var_names = sys_var_names + context_var_names + ['t-dummy', 's-dummy']
-
-    dataframe = pp.DataFrame(
-        data=data_dict,
-        vector_vars = vector_vars,
-        analysis_mode = 'multiple',
-        var_names = var_names
-        )
-
-
-    # Classify all the nodes into system, context, or dummy
-    node_classification_jpcmci = {i: node_classification[var] for i, var in enumerate(observed_indices)}
-    node_classification_jpcmci.update({time_dummy_index : "time_dummy", space_dummy_index : "space_dummy"})
-
-    # Create a J-PCMCI+ object, passing the dataframe and (conditional)
-    # independence test objects, as well as the observed temporal and spatial context nodes 
-    # and the indices of the dummies.
-    JPCMCIplus = JPCMCIplus(dataframe=dataframe,
-                              cond_ind_test=ParCorrMult(significance='analytic'), 
-                              node_classification=node_classification_jpcmci,
-                              verbosity=1,)
-
-    # Define the analysis parameters.
-    tau_max = 2
-    pc_alpha = 0.01
-
-    # Run J-PCMCI+
-    results = JPCMCIplus.run_jpcmciplus(tau_min=0, 
-                                  tau_max=tau_max, 
-                                  pc_alpha=pc_alpha)

@@ -1,6 +1,6 @@
 """Tigramite causal inference for time series."""
 
-# Authors: Martin Rabel, Jakob Runge <jakob@jakob-runge.com>
+# Authors: Martin Rabel, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -9,6 +9,7 @@ from sklearn.neighbors import KNeighborsRegressor, KernelDensity
 from functools import partial
 import tigramite.toymodels.non_additive as toy_setup
 from tigramite.causal_effects import CausalEffects
+from tigramite.models import _check_component_overlaps
 from tigramite.toymodels.non_additive import _Fct_on_grid, _Fct_smoothed
 
 
@@ -118,7 +119,16 @@ class MixedData:
 
     @staticmethod
     def Get_Len(continuous, categorical):
-        """Extract number of samples from data"""
+        """Extract number of samples from data
+
+        Parameters
+        ----------
+        continuous : array-like
+            Continuous data of shape (n_variables, T); may be empty.
+        categorical : array-like
+            Categorical data of shape (n_variables, T); used if continuous is
+            empty.
+        """
         if np.shape(continuous)[0] != 0:
             return np.shape(continuous)[1]
         else:
@@ -136,7 +146,15 @@ class MixedData:
 
     @classmethod
     def Call_map(cls, f, x):
-        """Execute call consistently."""
+        """Execute call consistently.
+
+        Parameters
+        ----------
+        f : callable or iterable of callables
+            Map(s) to evaluate.
+        x : array-like
+            Input samples.
+        """
         if hasattr(f, '__iter__'):
             result = []
             for coord in f:
@@ -167,14 +185,14 @@ class FitProvider_Continuous_Default:
 
     @classmethod
     def UseSklearn(cls, neighbors=10, weights='uniform'):
-        """Use an sci-kit learn KNeighborsRegressor
+        """Use a scikit-learn KNeighborsRegressor
 
         Parameters
         ----------
         neighbors : uint
             The number of neighbors to consider
         weights : string
-            Either 'uniform' or 'radius', see sci-kit learn.
+            Either 'uniform' or 'distance', see scikit-learn.
 
         Returns
         -------
@@ -185,16 +203,16 @@ class FitProvider_Continuous_Default:
 
     @classmethod
     def UseSklearn_GC(cls, **kwargs):
-        """Use an sci-kit learn GaussianProcessRegressor
+        """Use a scikit-learn GaussianProcessRegressor
 
         Parameters
         ----------
         ... : any-type
-            forwarded to sci-kit
+            forwarded to scikit-learn
 
         Returns
         -------
-        GC Fit-Provider : FitProvider_Continuous_Default
+        GP Fit-Provider : FitProvider_Continuous_Default
             Fit-Provider for use with FitSetup.
         """
         from sklearn.gaussian_process import GaussianProcessRegressor
@@ -240,14 +258,14 @@ class FitProvider_Density_Default:
 
     @classmethod
     def UseSklearn(cls, kernel='gaussian', bandwidth=0.2):
-        """Use an sci-kit learn KernelDensity
+        """Use a scikit-learn KernelDensity
 
         Parameters
         ----------
         kernel : string
-            E.g. 'gaussian', see sci-kit learn documentation.
+            E.g. 'gaussian', see scikit-learn documentation.
         bandwidth : float
-            See sci-kit learn documentation.
+            See scikit-learn documentation.
 
         Returns
         -------
@@ -370,6 +388,17 @@ class FitSetup:
         """Fit a mixed data mapping.
 
         See "Technical Appendix B" of the Causal Mediation Tutorial.
+
+        Parameters
+        ----------
+        domain : dict
+            Predictor data, mapping variable descriptions to sample arrays.
+        target : dict
+            Target data, mapping variable descriptions to sample arrays.
+        dont_wrap_1d_y_in_vector : bool, optional (default: True)
+            If True and there is a single target, return its fitted map directly
+            instead of a dict.
+
         """
         dont_wrap = dont_wrap_1d_y_in_vector and len(target) == 1
         result = {}
@@ -386,7 +415,17 @@ class FitSetup:
         return result
 
     def Fit_ContinuousTarget(self, x, y, dim_y):
-        """Fit a mixed-domain mapping with continuous target."""
+        """Fit a mixed-domain mapping with continuous target.
+
+        Parameters
+        ----------
+        x : dict
+            Predictor data, mapping variable descriptions to sample arrays.
+        y : array-like of shape (T,) or (T, dim_y)
+            Samples of the continuous target.
+        dim_y : int
+            Dimension of the target.
+        """
         if dim_y == 1:
             return self.Fit_ContinuousTarget_1D(x, y)
         else:
@@ -396,7 +435,15 @@ class FitSetup:
             return result
 
     def Fit_ContinuousTarget_1D(self, x, y):
-        """Fit a mixed-domain mapping with 1-dimensional continuous target."""
+        """Fit a mixed-domain mapping with 1-dimensional continuous target.
+
+        Parameters
+        ----------
+        x : dict
+            Predictor data, mapping variable descriptions to sample arrays.
+        y : array-like of shape (T,)
+            Samples of the one-dimensional continuous target.
+        """
         continuous_data, categorical_data, category_shape = MixedData.Split_data_into_categorical_and_continuous(x)
 
         category_count = MixedData.CategoryCount(category_shape)
@@ -419,7 +466,17 @@ class FitSetup:
             return MixedMap(maps, var_ids=x.keys(), dtype=y.dtype)
 
     def Fit_CategoricalTarget_MarkovKernel(self, x, y, y_category_count):
-        """Fit a mixed-domain probabilistic mapping (a Markov-kernel) with categorical target."""
+        """Fit a mixed-domain probabilistic mapping (a Markov-kernel) with categorical target.
+
+        Parameters
+        ----------
+        x : dict
+            Predictor data, mapping variable descriptions to sample arrays.
+        y : array-like
+            Samples of the categorical target.
+        y_category_count : int
+            Number of categories of the target.
+        """
         continuous_data, categorical_data, category_shape = MixedData.Split_data_into_categorical_and_continuous(x)
 
         category_count = MixedData.CategoryCount(category_shape)
@@ -510,14 +567,14 @@ class NaturalEffects_StandardMediationSetup:
     J. Pearl. Interpretation and identification of causal mediation. Psychological
     methods, 19(4):459, 2014.
 
-    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the adjust-
-    ment formula in mediation analysis. The international journal of biostatistics,
+    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the
+    adjustment formula in mediation analysis. The international journal of biostatistics,
     7(1), 2011.
 
     Parameters
     ----------
     fit_setup : fit model
-        A fit model to use internally, e.g. mixed_fit.FitSetup(). See there or technical
+        A fit model to use internally, e.g. causal_mediation.FitSetup(). See there or technical
         appendix B of the tutorial.
     source : toy_setup.VariableDescription
         The (description of, e.g. toy_setup.ContinuousVariable()) the effect-source.
@@ -538,12 +595,6 @@ class NaturalEffects_StandardMediationSetup:
         self.x = data[source]
         self.y = data[target]
         self.m = data[mediator]
-        X = source
-        Y = target
-        M = mediator
-        x = data[source]
-        y = data[target]
-        m = data[mediator]
 
         self._E_Y_XM = None
         self._P_Y_XM = None
@@ -623,11 +674,15 @@ class NaturalEffects_StandardMediationSetup:
 
         Parameters
         ----------
-        cf. NDE, NIE
+        change_from : single value of same type as single sample for X
+            Reference value of the intervention, cf. NDE, NIE.
+        change_to : single value of same type as single sample for X
+            Post-intervention value, cf. NDE, NIE.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
         """
         if self.X.is_categorical:
             # both_int = isinstance(change_from, int) and isinstance(change_to, int) does not work with numpy
@@ -649,18 +704,20 @@ class NaturalEffects_StandardMediationSetup:
             Post-intervention-value to which X is set by intervention in the world seen by the effect (directly).
 
         fct_of_nde : *callable* or None
-            Also in the case of a continuous Y the distribution, not just the expectation is identified.
-            However, a density-fit is not usually reasonable to do in practise. However, instead of
-            computing E[Y] can compute E[f(Y)] efficiently for any f. Assume f=id if None.
+            Only for continuous Y. For each sample, f is applied to the difference
+            E[Y | X=change_to, M] - E[Y | X=change_from, M]. The result is the mean of
+            f(difference) over the distribution of M given X=change_from. With None, f is the
+            identity, which gives the usual NDE. Note that this is not E[f(Y)].
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
         NDE : If Y is categorical -> np.array( # categories Y, 2 )
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
 
         NDE : If Y is continuous -> float
@@ -685,14 +742,15 @@ class NaturalEffects_StandardMediationSetup:
         change_to : single value of same type as single sample for X (float, int, or bool)
             Post-intervention-value to which X is set by intervention in the world seen by the mediator.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
         NIE : If Y is categorical -> np.array( # categories Y, 2 )
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by M from change_from to change_to, while keeping the value as (directly) seen by Y,
             as if X remained at change_from.
 
@@ -739,7 +797,7 @@ class NaturalEffects_StandardMediationSetup:
         by "double"-regression.
 
         Note: According to (see p.13)
-        [Shpitser, VanderWeele: A Complete Graphical Criterion for theAdjustment Formula in Mediation Analysis]
+        [Shpitser, VanderWeele: A Complete Graphical Criterion for the Adjustment Formula in Mediation Analysis]
         not just the expectation-value, but the full counterfactual distribution can be obtained via mediation-formula.
         """
         P_Y = toy_setup.ContinuousVariable(dimension=self.Y.categories)
@@ -777,7 +835,6 @@ class NaturalEffects_StandardMediationSetup:
         X = self.X
         M = self.M
         x = self.x
-        m = self.m
 
         if M.is_categorical:
             # if the image of the mapping in double-regression is finite, use a density fit instead
@@ -794,7 +851,7 @@ class NaturalEffects_StandardMediationSetup:
                     - MixedData.Call_map(ModifiedY, {X: [change_from]}))
 
     def _NIE_categorical_target(self, change_from, change_to):
-        """Compute NIE (continuous Y)
+        """Compute NIE (categorical Y)
 
         See 'NIE' above.
 
@@ -812,7 +869,8 @@ class NaturalEffects_StandardMediationSetup:
 
         if M.is_categorical:
             # if the image of the mapping in double-regression is finite, use a density fit instead
-            p_M_X01 = self.P_M_X([change_from, change_to])
+            # columns (after, before), as for continuous M and for the NDE
+            p_M_X01 = self.P_M_X([change_to, change_from])
             # sum over finite M:
             result = np.zeros([self.Y.categories, 2])  # 2 is for TE & CF
             for cM in range(M.categories):
@@ -826,7 +884,7 @@ class NaturalEffects_StandardMediationSetup:
                              MixedData.Call_map(ModifiedY, {X: [change_from]})]).T
 
     def NDE_grid(self, list_of_points, cf_delta=0.5, normalize_by_delta=False, fct_of_nde=None):
-        """Compute NDE as grided (unsmoothed) function
+        """Compute NDE as gridded (unsmoothed) function
 
         Parameters
         ----------
@@ -840,19 +898,21 @@ class NaturalEffects_StandardMediationSetup:
             Normalize the effect by dividing by cf_delta.
 
         fct_of_nde : *callable* or None
-            Also in the case of a continuous Y the distribution, not just the expectation is identified.
-            However, a density-fit is not usually reasonable to do in practise. However, instead of
-            computing E[Y] can compute E[f(Y)] efficiently for any f. Assume f=id if None.
+            Only for continuous Y. For each sample, f is applied to the difference
+            E[Y | X=change_to, M] - E[Y | X=change_from, M]. The result is the mean of
+            f(difference) over the distribution of M given X=change_from. With None, f is the
+            identity, which gives the usual NDE. Note that this is not E[f(Y)].
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
         NDE : If Y is categorical -> np.array( K = # grid points, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
 
         NDE : If Y is continuous -> np.array( K = # grid points )
@@ -863,7 +923,7 @@ class NaturalEffects_StandardMediationSetup:
         return _Fct_on_grid(self.NDE, list_of_points, cf_delta, normalize_by_delta, fct_of_nde=fct_of_nde)
 
     def NIE_grid(self, list_of_points, cf_delta=0.5, normalize_by_delta=False):
-        """Compute NIE as grided (unsmoothed) function
+        """Compute NIE as gridded (unsmoothed) function
 
         Parameters
         ----------
@@ -876,15 +936,16 @@ class NaturalEffects_StandardMediationSetup:
         normalize_by_delta : bool
             Normalize the effect by dividing by cf_delta.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
         NIE : If Y is categorical -> np.array( K = # grid points, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by M from change_from to change_to, while keeping the value of X "seen" (directly)
             by Y as if X remained at change_from.
 
@@ -921,22 +982,27 @@ class NaturalEffects_StandardMediationSetup:
             Normalize the effect by dividing by cf_delta.
 
         fct_of_nde : *callable* or None
-            Also in the case of a continuous Y the distribution, not just the expectation is identified.
-            However, a density-fit is not usually reasonable to do in practise. However, instead of
-            computing E[Y] can compute E[f(Y)] efficiently for any f. Assume f=id if None.
+            Only for continuous Y. For each sample, f is applied to the difference
+            E[Y | X=change_to, M] - E[Y | X=change_from, M]. The result is the mean of
+            f(difference) over the distribution of M given X=change_from. With None, f is the
+            identity, which gives the usual NDE. Note that this is not E[f(Y)].
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
-        NDE : If Y is categorical -> np.array( # steps, # categories Y, 2 )
+        x_values : np.array( # steps + 1 )
+            The reference-values of X (from min_x to max_x) at which the NDE is given.
+
+        NDE : If Y is categorical -> np.array( # steps + 1, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
 
-        NDE : If Y is continuous -> np.array( # steps )
+        NDE : If Y is continuous -> np.array( # steps + 1 )
             For each grid-point:
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
@@ -968,19 +1034,23 @@ class NaturalEffects_StandardMediationSetup:
         normalize_by_delta : bool
             Normalize the effect by dividing by cf_delta.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful
+        Exception
+            If the parameters are not meaningful.
 
         Returns
         -------
-        NIE : If Y is categorical -> np.array( # steps, # categories Y, 2 )
+        x_values : np.array( # steps + 1 )
+            The reference-values of X (from min_x to max_x) at which the NIE is given.
+
+        NIE : If Y is categorical -> np.array( # steps + 1, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by M from change_from to change_to, while keeping the value of X "seen" (directly)
             by Y as if X remained at change_from.
 
-        NDE : If Y is continuous -> np.array( # steps )
+        NIE : If Y is continuous -> np.array( # steps + 1 )
             For each grid-point:
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by M from change_from to change_to, while keeping the value of X "seen" (directly)
@@ -1009,8 +1079,8 @@ class NaturalEffects_GraphMediation:
     J. Pearl. Interpretation and identification of causal mediation. Psychological
     methods, 19(4):459, 2014.
 
-    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the adjust-
-    ment formula in mediation analysis. The international journal of biostatistics,
+    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the
+    adjustment formula in mediation analysis. The international journal of biostatistics,
     7(1), 2011.
 
     Parameters
@@ -1022,19 +1092,19 @@ class NaturalEffects_GraphMediation:
     graph_type : string
         The type of graph, tested for 'dag' and 'stationary_dag' (time-series). See 'Causal Effects' tutorial.
     tau_max : uint
-        Maximum lag to be considered (can be relevant for adjustment sets, passed to 'Causal Effects' class).
+        Maximum lag to be considered (passed to the dataframe's construct_array when the samples are built).
     fit_setup : fit model
-        A fit model to use internally, e.g. mixed_fit.FitSetup(). See there or technical
+        A fit model to use internally, e.g. causal_mediation.FitSetup(). See there or technical
         appendix B of the tutorial.
     observations_data : dictionary ( keys=toy_setup.VariableDescription, values=np.array(N) )
         The data as map variable-description -> samples; e.g. toy_setup.world.Observables(),
         or toy_setup.VariablesFromDataframe( tigramite dataframe )
     effect_source : toy_setup.VariableDescription or (idx, -lag)
         The (description of, e.g. toy_setup.ContinuousVariable()) the effect-source.
-    effect_target : toy_setup.VariableDescriptionor (idx, -lag)
+    effect_target : toy_setup.VariableDescription or (idx, -lag)
         The (description of, e.g. toy_setup.ContinuousVariable()) the effect-target.
     blocked_mediators : iterable of Variable-descriptions or 'all'
-        Which mediators to 'block' (consider indirect), *un*\ blocked mediators are considered as
+        Which mediators to 'block' (consider indirect), *un*\\ blocked mediators are considered as
         contributions to the *direct* effect.
     adjustment_set : iterable of Variable-descriptions or 'auto'
         Adjustment-set to use. Will be validated if specified explicitly, if 'auto', will try
@@ -1087,7 +1157,7 @@ class NaturalEffects_GraphMediation:
         else:
             M = data[blocked_mediators]
             if not set(M) <= set(cfx_xy.M):
-                raise Exception("Blocked mediators, if specified, must actually be mediators, try using"
+                raise Exception("Blocked mediators, if specified, must actually be mediators, try using "
                                 "set-intersection with causal_effects_instance_xy.M instead.")
         if len(M) == 0 and not fall_back_to_total_effect:
             raise Exception("There are no mediators, use total-effect estimation instead or set "
@@ -1108,9 +1178,23 @@ class NaturalEffects_GraphMediation:
             # optimality for the nde by continuity for the estimator variance)
             Z = cfx_xy.get_optimal_set()
 
-            if not valid(Z) and adjustment_set_auto:
-                # fall back to adjust, which should work if any single adjustmentset works
+            # If the optimal set does not exist, no valid adjustment set for
+            # X -> Y exists (Runge, NeurIPS 2021, Theorem 2), so Z stays False.
+            # The optimal set for X -> Y need not be valid for X -> M and
+            # X u M -> Y: then fall back to Adjust(X, Y), which is valid for
+            # both if any single adjustment set is.
+            if Z is not False and not valid(Z):
                 Z = cfx_xy._get_adjust_set()
+
+            if Z is False:
+                # No valid adjustment set exists at all
+                self.valid = False
+                if only_check_validity:
+                    return
+                raise Exception(
+                    "The graph-effect you are trying to estimate is not identifiable via one-step adjustment: "
+                    "no valid adjustment set for X -> Y exists. Try using a different query "
+                    "or refine the causal graph by expert knowledge.")
 
             adjustment_set = data.ReverseLookupMulti(Z, "Adjustment")
 
@@ -1134,7 +1218,7 @@ class NaturalEffects_GraphMediation:
             else:
                 raise Exception(
                     "The adjustment-set specified is not valid for one-step adjustment, "
-                    "try using or a different adjustment-set (or set it to 'auto'), a different query "
+                    "try using a different adjustment-set (or set it to 'auto'), a different query "
                     "or refine the causal graph by expert knowledge. "
                     "For the implemented method, there must be an adjustment-set, valid for both X u M -> Y and "
                     "X -> Y. If such a set exists, Perkovic's Adjust(X,Y) is valid, which is tried as "
@@ -1145,11 +1229,22 @@ class NaturalEffects_GraphMediation:
         self.BlockedMediators = data.ReverseLookupMulti(M)
         self.AdjustmentSet = data.ReverseLookupMulti(Z)
 
+        # Vector-valued variables (vector_vars): the graph is defined on
+        # nodes, the fits use one variable per component. Nodes must not
+        # share components.
+        dataframe = data.DataFrame()
+        if getattr(dataframe, 'has_vector_data', False):
+            _check_component_overlaps(dataframe, [X], [Y],
+                                      extra_groups=[('M', list(M)), ('Z', list(Z))])
+
         # ----- STORE RESULTS ON INSTANCE -----
-        self.X, self.sources = data.Get("Source", [X], tau_max=tau_max)
-        self.X = self.X[0]  # currently univariate anyway
-        self.Y, self.targets = data.Get("Target", [Y], tau_max=tau_max)
-        self.Y = self.Y[0]
+        # X_ids and Y_ids: one id per component (a single id for scalar X, Y)
+        self.X_ids, self.sources = data.Get("Source", [X], tau_max=tau_max)
+        self.X = self.X_ids[0]
+        self.Y_ids, self.targets = data.Get("Target", [Y], tau_max=tau_max)
+        self.Y = self.Y_ids[0]
+        if len(self.Y_ids) > 1 and any(y.is_categorical for y in self.Y_ids):
+            raise NotImplementedError("A vector-valued target Y must have continuous components.")
         if len(M) > 0:
             self.M_ids, self.mediators = data.Get("Mediator", M, tau_max=tau_max)
         else:
@@ -1168,25 +1263,50 @@ class NaturalEffects_GraphMediation:
         self._E_Y_XMZ = None
         self._P_Y_XMZ = None
 
+    def _fixed_x(self, x):
+        """Samples of X all set to x, as a dictionary over the components of X.
+
+        x is a single value for scalar X, and an array-like with one value per
+        component for vector-valued X.
+        """
+        values = np.atleast_1d(np.asarray(x))
+        if len(self.X_ids) == 1 and values.size == 1:
+            return {self.X: np.full_like(self.sources[self.X], x)}
+        if values.shape != (len(self.X_ids),):
+            raise ValueError("X has %d components; the value has shape %s."
+                             % (len(self.X_ids), str(np.shape(x))))
+        return {x_id: np.full_like(self.sources[x_id], value)
+                for x_id, value in zip(self.X_ids, values)}
+
+    def _valid_x(self, x):
+        values = np.atleast_1d(np.asarray(x))
+        if values.size != len(self.X_ids):
+            return False
+        return all(x_id.ValidValue(value) for x_id, value in zip(self.X_ids, values))
+
     def E_Y_XMZ_fixed_x_obs_mz(self, x):
         """Provide samples Y( fixed x, observed m, z ) from fit of E[Y|X,M,Z]
 
         Parameters
         ----------
         x : single value of same type as single sample for X (float, int, or bool)
-            The fixed value of X.
+            The fixed value of X; for vector-valued X an array-like with one
+            value per component.
 
         Returns
         -------
         Y( fixed x, observed m, z ) : np.array(N)
-            Samples of Y estimated from observations and fit.
+            Samples of Y estimated from observations and fit. For
+            vector-valued Y an array of shape (components of Y, N).
         """
         assert not self.Y.is_categorical
         if self._E_Y_XMZ is None:
             self._E_Y_XMZ = self.fit_setup.Fit({**self.sources, **self.mediators, **self.adjustment}, self.targets)
 
-        return self._E_Y_XMZ({self.X: np.full_like(self.sources[self.X], x),
-                              **self.mediators, **self.adjustment})
+        values = {**self._fixed_x(x), **self.mediators, **self.adjustment}
+        if len(self.Y_ids) == 1:
+            return self._E_Y_XMZ(values)
+        return np.array([self._E_Y_XMZ[y_id](values) for y_id in self.Y_ids])
 
     def P_Y_XMZ_fixed_x_obs_mz(self, x):
         """Provide for all samples of M, Z the likelihood P( Y | fixed x, observed m, z ) from fit of P[Y|X,M,Z]
@@ -1204,8 +1324,7 @@ class NaturalEffects_GraphMediation:
         assert self.Y.is_categorical
         if self._P_Y_XMZ is None:
             self._P_Y_XMZ = self.fit_setup.Fit({**self.sources, **self.mediators, **self.adjustment}, self.targets)
-        return self._P_Y_XMZ({self.X: np.full_like(self.sources[self.X], x),
-                              **self.mediators, **self.adjustment})
+        return self._P_Y_XMZ({**self._fixed_x(x), **self.mediators, **self.adjustment})
 
     def Valid(self):
         """Get validity of adjustment-set
@@ -1224,29 +1343,39 @@ class NaturalEffects_GraphMediation:
         ----------
         change_from : single value of same type as single sample for X (float, int, or bool)
             Reference-value to which X is set by intervention in the world seen by the (blocked) mediators.
+            For vector-valued X (vector_vars), an array-like with one value per component.
 
         change_to : single value of same type as single sample for X (float, int, or bool)
             Post-intervention-value to which X is set by intervention in the world seen by the effect (directly).
+            For vector-valued X, an array-like with one value per component.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful or if adjustment-set is not valid.
+        Exception
+            If the parameters are not meaningful or the adjustment set is not
+            valid.
 
         Returns
         -------
         NDE : If Y is categorical -> np.array( # categories Y, 2 )
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
 
         NDE : If Y is continuous -> float
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
+            For vector-valued Y, an array with one value per component.
         """
         if not self.valid:
             raise Exception("Valid adjustment-set is required!")
-        if not (self.X.ValidValue(change_from) and self.X.ValidValue(change_to)):
-            raise Exception("NDE change must be at valid values of the source-variable (e.g. categorical, and within "
-                            "the range [0,num-categories).")
+        for value in (change_from, change_to):
+            if np.size(value) != len(self.X_ids):
+                raise ValueError("X has %d component(s); change_from and change_to must have "
+                                 "one value per component, got shape %s."
+                                 % (len(self.X_ids), str(np.shape(value))))
+        if not (self._valid_x(change_from) and self._valid_x(change_to)):
+            raise Exception("NDE change must be at valid values of the source-variable (e.g. for categorical X, within "
+                            "the range [0, num-categories)).")
         if self.Y.is_categorical:
             return np.array([self._NDE_categorical_target_full_density(change_to, change_from),
                              self._NDE_categorical_target_full_density(change_from, change_from)]).T
@@ -1265,13 +1394,17 @@ class NaturalEffects_GraphMediation:
         difference = (self.E_Y_XMZ_fixed_x_obs_mz(change_to)
                       - self.E_Y_XMZ_fixed_x_obs_mz(change_from))
 
-        Difference = toy_setup.ContinuousVariable()
-        E_Difference_X = self.fit_setup.Fit({**self.sources, **self.adjustment},
-                                            {Difference: difference})
+        def nde(difference_component):
+            Difference = toy_setup.ContinuousVariable()
+            E_Difference_X = self.fit_setup.Fit({**self.sources, **self.adjustment},
+                                                {Difference: difference_component})
+            E_NDE_per_c = E_Difference_X({**self._fixed_x(change_from), **self.adjustment})
+            return np.mean(E_NDE_per_c)
 
-        E_NDE_per_c = E_Difference_X({self.X: np.full_like(self.sources[self.X], change_from), **self.adjustment})
-
-        return np.mean(E_NDE_per_c)
+        if len(self.Y_ids) == 1:
+            return nde(difference)
+        # vector-valued Y: one NDE per component
+        return np.array([nde(component) for component in difference])
 
     def _NDE_categorical_target_full_density(self, cf_x, reference_x):
         """Compute NDE as full density (categorical Y)
@@ -1283,7 +1416,7 @@ class NaturalEffects_GraphMediation:
         by "double"-regression.
 
         Note: According to (see p.13)
-        [Shpitser, VanderWeele: A Complete Graphical Criterion for theAdjustment Formula in Mediation Analysis]
+        [Shpitser, VanderWeele: A Complete Graphical Criterion for the Adjustment Formula in Mediation Analysis]
         not just the expectation-value, but the full counterfactual distribution can be obtained via mediation-formula.
 
         Note: If all M and Z are categorical, after fixing X=x, the fitted P( Y | X=x, M=m ), is actually
@@ -1312,11 +1445,8 @@ class NaturalEffects_GraphMediation:
             P_P_Y_xz = self.fit_setup.Fit({**self.sources, **self.adjustment}, {P_Y: transformed_y})
 
             C_NDE_per_c = MixedData.Call_map(P_P_Y_xz,
-                                                       {self.X: np.full_like(self.sources[self.X], reference_x),
+                                                       {**self._fixed_x(reference_x),
                                                         **self.adjustment})
-            print(labels_y)
-            print(C_NDE_per_c.shape)
-            print(labels_y.shape)
             P_NDE_per_c = np.matmul(C_NDE_per_c, labels_y)
             return np.mean(P_NDE_per_c, axis=0)  # Axis 1 is p of different categories
 
@@ -1325,7 +1455,7 @@ class NaturalEffects_GraphMediation:
             E_P_Y_xz = self.fit_setup.Fit({**self.sources, **self.adjustment}, {P_Y: p_y_values})
 
             P_NDE_per_c = MixedData.Call_map(E_P_Y_xz,
-                                                       {self.X: np.full_like(self.sources[self.X], reference_x),
+                                                       {**self._fixed_x(reference_x),
                                                         **self.adjustment})
 
             return np.mean(P_NDE_per_c, axis=1)  # Axis 0 is p of different categories
@@ -1354,23 +1484,32 @@ class NaturalEffects_GraphMediation:
         normalize_by_delta : bool
             Normalize the effect by dividing by cf_delta.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful, adjustment-set is not valid or
-        normalization requested makes no sense (normalizing probabilites by delta).
+        Exception
+            If the parameters are not meaningful, the adjustment set is not
+            valid, or the requested normalization makes no sense (normalizing
+            probabilities by delta).
 
         Returns
         -------
-        NDE : If Y is categorical -> np.array( # steps, # categories Y, 2 )
+        x_values : np.array( # steps + 1 )
+            The reference-values of X (from min_x to max_x) at which the NDE is given.
+
+        NDE : If Y is categorical -> np.array( # steps + 1, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
 
-        NDE : If Y is continuous -> np.array( # steps )
+        NDE : If Y is continuous -> np.array( # steps + 1 )
             For each grid-point:
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
+            For vector-valued Y, an array of shape (# steps + 1, components of Y). Needs a scalar X.
         """
+        if len(self.X_ids) > 1:
+            raise NotImplementedError("NDE_smoothed needs a scalar X; for vector-valued X use NDE "
+                                      "with vectors change_from and change_to.")
         if self.Y.is_categorical and normalize_by_delta:
             raise Exception("Do not normalize categorical output-probabilities by delta. (They are probabilities, "
                             "so normalizing them in this way makes no sense.) Normalize the difference instead.")
@@ -1428,8 +1567,8 @@ class CausalMediation(CausalEffects):
     J. Pearl. Interpretation and identification of causal mediation. Psychological
     methods, 19(4):459, 2014.
 
-    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the adjust-
-    ment formula in mediation analysis. The international journal of biostatistics,
+    I. Shpitser and T. J. VanderWeele. A complete graphical criterion for the
+    adjustment formula in mediation analysis. The international journal of biostatistics,
     7(1), 2011.
 
     Parameters
@@ -1444,6 +1583,13 @@ class CausalMediation(CausalEffects):
         Index of the effect-source.
     Y : (idx, -lag)
         Index of the effect-target.
+
+        With vector_vars in the dataframe, X, Y, the mediators and the
+        adjustment set can be vector-valued. The graph is defined on the
+        variables; the fits use one variable per component. Values of a
+        vector-valued X are array-likes with one value per component, and
+        the NDE of a vector-valued Y (continuous components only) has one
+        value per component. The variables must not share components.
     S : None
         Reserved. Must be None in current version.
     hidden_variables : None
@@ -1467,15 +1613,15 @@ class CausalMediation(CausalEffects):
         ----------
         dataframe : tigramite.Dataframe
             Observed data.
-        mixed_data_estimator : mixed_fit.FitSetup
-            The fit-configuration to use. See mixed_fit.FitSetup and the Mediation tutorial, Appendix B.
+        mixed_data_estimator : causal_mediation.FitSetup
+            The fit-configuration to use. See causal_mediation.FitSetup and the Mediation tutorial, Appendix B.
         blocked_mediators : 'all' or *iterable* of < (idx, -lag) >
-            Which mediators to 'block' (consider indirect), *un*\ blocked mediators are considered as
+            Which mediators to 'block' (consider indirect), *un*\\ blocked mediators are considered as
             contributions to the *direct* effect.
         adjustment_set : 'auto' or None or *iterable* < (idx, -lag) >
             Adjustment-set to use. Will be validated if specified explicitly, if 'auto' or None, will try
             to use an 'optimal' set, fall back to [Perkovic et al]'s adjustment-set (which should always
-            work if single-set adjustment as in [Shpitser, VanderWeele] os possible; this follows
+            work if single-set adjustment as in [Shpitser, VanderWeele] is possible; this follows
             from combining results of [Shpitser, VanderWeele] and [Perkovic et al]).
             See 'Causal Effects' and its tutorial for more info and references on (optimal) adjustment.
         use_mediation_impl_for_total_effect_fallback : bool
@@ -1521,26 +1667,31 @@ class CausalMediation(CausalEffects):
         ----------
         reference_value_x : single value of same type as single sample for X (float, int, or bool)
             Reference-value to which X is set by intervention in the world seen by the (blocked) mediators.
+            For vector-valued X (vector_vars), an array-like with one value per component.
 
         cf_intervention_value_x : single value of same type as single sample for X (float, int, or bool)
             Post-intervention-value to which X is set by intervention in the world seen by the effect (directly).
+            For vector-valued X, an array-like with one value per component.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful or if adjustment-set is not valid.
+        Exception
+            If the parameters are not meaningful or the adjustment set is not
+            valid.
 
         Returns
         -------
         NDE : If Y is categorical -> np.array( # categories Y, 2 )
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
 
         NDE : If Y is continuous -> float
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
+            For vector-valued Y, an array with one value per component.
         """
         if self.MediationEstimator is None:
-            raise Exception("Call fit_natural_direct_effect_x before using predict_natural_direct_effect.")
+            raise Exception("Call fit_natural_direct_effect before using predict_natural_direct_effect.")
         return self.MediationEstimator.NDE(change_from=reference_value_x, change_to=cf_intervention_value_x)
 
     def predict_natural_direct_effect_function(self, min_x, max_x, cf_delta=0.5,
@@ -1568,25 +1719,31 @@ class CausalMediation(CausalEffects):
         normalize_by_delta : bool
             Normalize the effect by dividing by cf_delta.
 
-        Throws
+        Raises
         ------
-        Raises and exception if parameters are not meaningful, adjustment-set is not valid or
-        normalization requested makes no sense (normalizing probabilites by delta).
+        Exception
+            If the parameters are not meaningful, the adjustment set is not
+            valid, or the requested normalization makes no sense (normalizing
+            probabilities by delta).
 
         Returns
         -------
-        NDE : If Y is categorical -> np.array( # steps, # categories Y, 2 )
+        x_values : np.array( # steps + 1 )
+            The reference-values of X (from min_x to max_x) at which the NDE is given.
+
+        NDE : If Y is categorical -> np.array( # steps + 1, # categories Y, 2 )
             For each grid-point:
-            The probabilities the categories of Y (after, before) changing the interventional value of X
+            The probabilities of the categories of Y (after, before) changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
 
-        NDE : If Y is continuous -> np.array( # steps )
+        NDE : If Y is continuous -> np.array( # steps + 1 )
             For each grid-point:
             The change in the expectation-value of Y induced by changing the interventional value of X
             as "seen" by Y from change_from to change_to, while keeping (blocked) M as if X remained at change_from.
+            For vector-valued Y, an array of shape (# steps + 1, components of Y). Needs a scalar X.
         """
         if self.MediationEstimator is None:
-            raise Exception("Call fit_natural_direct_effect before using predict_natural_direct_effect_x.")
+            raise Exception("Call fit_natural_direct_effect before using predict_natural_direct_effect_function.")
         return self.MediationEstimator.NDE_smoothed(min_x, max_x, cf_delta,
                                                     steps, smoothing_gaussian_sigma_in_steps,
                                                     normalize_by_delta)

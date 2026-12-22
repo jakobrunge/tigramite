@@ -108,117 +108,229 @@ def test_multiple_paths_first_edges_checked():
 
     assert G.is_amenable([(0, 0)], [(3, 0)]) is True
     
-cf = pytest.importorskip("ciflypy")
-from tigramite.graphs import Graphs
+# ---------------------------------------------------------------------------
+# Reference implementation, written directly from the definitions and
+# independent of tigramite.graphs:
+#
+#   Zhang (2008), Def. 3.1: a directed edge X -> Y in a MAG is *visible* iff
+#   there is a vertex V not adjacent to Y such that either V *-> X, or there
+#   is a collider path between V and X that is into X and on which every
+#   non-endpoint vertex is a parent of Y.
+#
+#   Amenability (Perkovic et al., 2018): every proper possibly directed path
+#   from X to Y starts with a visible edge. Without circle marks a possibly
+#   directed path is a directed path; *proper* means that only its first
+#   vertex is in X.
+#
+# Graphs are dicts {"-->": [(u, v), ...], "<->": [(u, v), ...]} over integer
+# vertices; (u, v) in "-->" means u -> v.
+# ---------------------------------------------------------------------------
 
-def generate_random_mg(N, tau_max, edge_prob=0.5, bidirected_fraction=0.33, seed=42):
-    """
-    Generate a random mixed graph with N nodes. It is acyclic but may contain almost-cycles.
-    It returns the graph once in the form used in tigramite and once in the form used in cifly.
+def _neighbourhoods(g):
+    pa, ch, sp, adj = {}, {}, {}, {}
+    for u, v in g["-->"]:
+        ch.setdefault(u, set()).add(v)
+        pa.setdefault(v, set()).add(u)
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    for u, v in g["<->"]:
+        sp.setdefault(u, set()).add(v)
+        sp.setdefault(v, set()).add(u)
+        adj.setdefault(u, set()).add(v)
+        adj.setdefault(v, set()).add(u)
+    return pa, ch, sp, adj
 
-    Steps:
-    1. Start with an empty directed graph.
-    2. Add directed edges i -> j for i > j with probability edge_prob.
-    3. Convert around 1/3 of directed edges to bidirected edges.
-    4. Use a seed for full reproducibility.
-    """
-    rng = np.random.default_rng(seed)
 
-    # MG uses shape (N, N, tau_max + 1, tau_max + 1) in Tigramite
-    graph = np.zeros((N, N, tau_max + 1, tau_max + 1), dtype="<U3")
-    graph[:] = ""
-    test_graph = {'-->': [], '<->': []}
+def reference_is_visible(g, x, y):
+    """Visibility of the directed edge x -> y (Zhang 2008, Def. 3.1)."""
+    pa, ch, sp, adj = _neighbourhoods(g)
+    if y not in ch.get(x, ()):
+        return False
+    adj_y = adj.get(y, set())
+    pa_y = pa.get(y, set())
 
-    # Step 1–2: Create a DAG (edges only from lower index to higher)
-    for i in range(N):
-        for j in range(N):
-            for lagi in range(tau_max + 1):
-                for lagj in range(lagi + 1):
-                    if (i + lagi * N > j + lagj * N) and rng.random() < edge_prob:
-                        # Step 3: Convert 1/3 of directed edges into bidirected edges
-                        if rng.random() < bidirected_fraction:
-                            graph[i, j, lagi, lagj] = "<->"
-                            graph[j, i, lagj, lagi] = "<->"
-                            test_graph['<->'].append((i + lagi * N, j + lagj * N))
-                        else:
-                            graph[i, j, lagi, lagj] = "-->"
-                            graph[j, i, lagj, lagi] = "<--"
-                            test_graph['-->'].append((i + lagi * N, j + lagj * N))
-    return graph, test_graph
+    def into(w):
+        # vertices u with an edge u *-> w (arrowhead at w)
+        return pa.get(w, set()) | sp.get(w, set())
 
-def reference_is_visible(g, X, Y):
-        sets = {"X": X, "Y": Y}
-        is_visible_table = """
-                    EDGES --> <--, <->
-                    SETS X, Y
-                    COLORS mediator, collider, deadend, Y
-                    START  ... [Y] AT Y
-                    OUTPUT ... [collider]
-                    
-                    ... [Y]        | -->    [mediator] | next in X
-                    ... [mediator] | <->    [collider] | next not in Y and next not in X
-                    ... [mediator] | <--    [collider] | next not in Y and next not in X
-                    ... [Y]        | -->    [mediator] | next not in X
-                    ... [Y]        | <--,<-> [deadend] | next not in X
-                    """
-        reached = cf.reach(g, sets, is_visible_table, table_as_string=True)
-        return not len(reached) == 0
+    # V *-> X with V not adjacent to Y
+    for v in into(x):
+        if v != y and v not in adj_y:
+            return True
+    # Collider path V *-> W_k <-> ... <-> W_1 <-> X with every W a parent of Y.
+    frontier = [w for w in sp.get(x, set()) if w in pa_y]
+    seen = set(frontier) | {x}
+    while frontier:
+        w = frontier.pop()
+        for u in into(w):
+            if u in seen or u == y:
+                continue
+            if u not in adj_y:
+                return True                      # u is the endpoint V
+            if u in pa_y and w in sp.get(u, set()):
+                seen.add(u)                      # u <-> w: u is a collider
+                frontier.append(u)
+    return False
+
+
+def reference_has_proper_directed_path(g, X, Y):
+    """Whether some proper directed path leads from X to Y."""
+    return bool(_first_edges_of_proper_paths(g, X, Y))
+
+
+def _first_edges_of_proper_paths(g, X, Y):
+    pa, ch, sp, adj = _neighbourhoods(g)
+    X, Y = set(X), set(Y)
+    # Y and the ancestors of Y along directed paths that avoid X
+    an_y = set(Y)
+    stack = list(Y)
+    while stack:
+        n = stack.pop()
+        for p in pa.get(n, ()):
+            if p not in an_y and p not in X:
+                an_y.add(p)
+                stack.append(p)
+    return [(x, c) for x in X for c in ch.get(x, ())
+            if c not in X and c in an_y]
+
 
 def reference_is_amenable(g, X, Y):
-        invisibles = set()
-        for (x, y) in g["-->"]:
-            if (x in X) and not (y in X):
-                if not reference_is_visible(g, [x], [y]):
-                    invisibles.add(y)
-        sets = {"X": X, "Invisibles": invisibles}
-        is_not_amenable_table = """
-                    EDGES --> <--, <->
-                    SETS X, Y, Invisibles
-                    COLORS yield
-                    START ... [yield] AT Invisibles
-                    OUTPUT ... [yield]
+    """Amenability of (X, Y) (Perkovic et al. 2018), MAG without circles."""
+    return all(reference_is_visible(g, x, c)
+               for x, c in _first_edges_of_proper_paths(g, X, Y))
 
-                    ... [yield]  | -->  [yield] | next not in X and next not in Invisibles
-                    """
-        reached = cf.reach(g, sets, is_not_amenable_table, table_as_string=True)
-        if set(reached).intersection(Y) == set():
-            return True
-        return False
 
-@pytest.mark.parametrize("N,tau_max,edge_prob,bidirected_fraction,realisations,node_set_size,seed", [
-    # (5, 2, 0.5, 0.33, 100, 3, 42),  # default quick check
-    (5, 2, 0.25, 0.2, 100, 3, 42), # default quick check
-])
-def test_is_amenable_randomized(N, tau_max, edge_prob, bidirected_fraction, realisations, node_set_size, seed):
-    rng_global = np.random.default_rng(seed)
-    skips = 0
-    for i in range(realisations):
-        found = False
-        for tries in range(1000):
-            try:
-                graph, test_graph = generate_random_mg(
-                    N, tau_max, edge_prob, bidirected_fraction,
-                    seed=seed + i * 10_000 + tries
-                )
-                causal_graph = Graphs(
-                    graph, graph_type="tsg_mag", tau_max=tau_max, verbosity=0
-                )
-                found = True
-                break
-            except Exception:
-                continue  # skip invalid graphs
+# Hand-checked visibility of X -> Y with X = 1, Y = 2 (V = 0, W = 3).
+VISIBILITY_CASES = [
+    ("V->X->Y", {"-->": [(0, 1), (1, 2)], "<->": []}, True),
+    ("X->Y", {"-->": [(1, 2)], "<->": []}, False),
+    ("V<->X->Y", {"-->": [(1, 2)], "<->": [(0, 1)]}, True),
+    ("V->X->Y, V->Y", {"-->": [(0, 1), (1, 2), (0, 2)], "<->": []}, False),
+    ("V<->W<->X->Y, W->Y",
+     {"-->": [(1, 2), (3, 2)], "<->": [(0, 3), (3, 1)]}, True),
+    ("V<->W<->X->Y, W<->Y",
+     {"-->": [(1, 2)], "<->": [(0, 3), (3, 1), (3, 2)]}, False),
+    ("V->W<->X->Y, W->Y",
+     {"-->": [(1, 2), (3, 2), (0, 3)], "<->": [(3, 1)]}, True),
+    ("V->W->X->Y, W->Y",
+     {"-->": [(1, 2), (3, 2), (0, 3), (3, 1)], "<->": []}, False),
+]
 
-        if not found:
-            pytest.skip(
-                f"Could not generate valid MG without almost-cycles "
-                f"(N={N}, tau_max={tau_max}, edge_prob={edge_prob}, "
-                f"bidirected_fraction={bidirected_fraction}, seed={seed+i})"
-            )
 
-        X = rng_global.choice(N * (tau_max + 1) - node_set_size, size=node_set_size, replace=False)
-        source_nodes = [(n % N, -1 * (n // N)) for n in X]
-        Y = rng_global.choice(np.arange(max(X), N * (tau_max + 1)), size=node_set_size, replace=False)
-        target_nodes = [(n % N, -1 * (n // N)) for n in Y]
-        ref = reference_is_amenable(test_graph, list(X), list(Y))
-        got = causal_graph.is_amenable(source_nodes, target_nodes)
-        assert ref == got
+def _contemporaneous_tsg_mag(g, N=4):
+    """tsg_mag array (tau_max=0) for a graph dict over vertices 0..N-1."""
+    graph = make_empty_tsg_graph(N, tau_max=0)
+    for u, v in g["-->"]:
+        graph[u, v, 0, 0] = "-->"
+        graph[v, u, 0, 0] = "<--"
+    for u, v in g["<->"]:
+        graph[u, v, 0, 0] = "<->"
+        graph[v, u, 0, 0] = "<->"
+    return graph
+
+
+@pytest.mark.parametrize("name,g,visible", VISIBILITY_CASES,
+                         ids=[c[0] for c in VISIBILITY_CASES])
+def test_reference_visibility(name, g, visible):
+    """The reference itself is checked on textbook cases."""
+    assert reference_is_visible(g, 1, 2) is visible
+
+
+@pytest.mark.parametrize("name,g,visible", VISIBILITY_CASES,
+                         ids=[c[0] for c in VISIBILITY_CASES])
+def test_is_amenable_textbook_cases(name, g, visible):
+    """X -> Y starts the only proper directed path from X to Y, so (X, Y) is
+    amenable iff X -> Y is visible."""
+    G = Graphs(_contemporaneous_tsg_mag(g), graph_type="tsg_mag", tau_max=0)
+    assert G.is_amenable([(1, 0)], [(2, 0)]) is visible
+
+
+def generate_random_ancestral_graph(N, tau_max, edge_prob, bidirected_prob,
+                                    seed):
+    """Random ancestral time-series graph without circle marks.
+
+    Vertex n = i + lag * N stands for (i, -lag). Directed edges go from a
+    larger to a smaller index, i.e. forward in time or contemporaneously, so
+    the directed part is acyclic. A bidirected edge is added only between
+    non-adjacent vertices neither of which is an ancestor of the other, so
+    the graph is ancestral (no almost-cycles) by construction.
+
+    Returns the tigramite tsg_mag array and the reference dict.
+    """
+    rng = np.random.default_rng(seed)
+    M = N * (tau_max + 1)
+    graph = make_empty_tsg_graph(N, tau_max)
+    g = {"-->": [], "<->": []}
+
+    def put(a, b, mark_ab, mark_ba):
+        i, lagi = a % N, a // N
+        j, lagj = b % N, b // N
+        graph[i, j, lagi, lagj] = mark_ab
+        graph[j, i, lagj, lagi] = mark_ba
+
+    for a in range(M):
+        for b in range(a):
+            if rng.random() < edge_prob:
+                put(a, b, "-->", "<--")
+                g["-->"].append((a, b))
+
+    pa, _, _, adj = _neighbourhoods(g)
+    ancestors = {}
+    for v in range(M):                       # parents have larger indices
+        anc, stack = set(), [v]
+        while stack:
+            for p in pa.get(stack.pop(), ()):
+                if p not in anc:
+                    anc.add(p)
+                    stack.append(p)
+        ancestors[v] = anc
+
+    for a in range(M):
+        for b in range(a):
+            if (b not in adj.get(a, set()) and a not in ancestors[b]
+                    and rng.random() < bidirected_prob):
+                put(a, b, "<->", "<->")
+                g["<->"].append((a, b))
+    return graph, g
+
+
+@pytest.mark.parametrize(
+    "N,tau_max,edge_prob,bidirected_prob,realisations,node_set_size,seed", [
+        (4, 2, 0.3, 0.3, 200, 1, 42),
+        (5, 2, 0.25, 0.3, 200, 2, 7),
+    ])
+def test_is_amenable_randomized(N, tau_max, edge_prob, bidirected_prob,
+                                realisations, node_set_size, seed):
+    """Graphs.is_amenable agrees with the definition-based reference.
+
+    Y is drawn downstream of X, so that proper directed paths from X to Y
+    occur. The test checks at the end that both amenable and non-amenable
+    queries with such paths were drawn, so it cannot pass vacuously.
+    """
+    rng = np.random.default_rng(seed)
+    M = N * (tau_max + 1)
+    to_node = lambda n: (int(n) % N, -(int(n) // N))
+    n_amenable_with_path = n_not_amenable = 0
+    for r in range(realisations):
+        graph, g = generate_random_ancestral_graph(
+            N, tau_max, edge_prob, bidirected_prob, seed=seed * 100_003 + r)
+        G = Graphs(graph, graph_type="tsg_mag", tau_max=tau_max, verbosity=0)
+
+        # X among the vertices with index >= node_set_size, Y downstream
+        # (smaller index) of the latest-index vertex of X, disjoint from X.
+        X = [int(v) for v in rng.choice(np.arange(node_set_size, M),
+                                        size=node_set_size, replace=False)]
+        candidates = [v for v in range(max(X)) if v not in X]
+        Y = [int(v) for v in rng.choice(candidates, size=min(
+            node_set_size, len(candidates)), replace=False)]
+
+        ref = reference_is_amenable(g, X, Y)
+        got = G.is_amenable([to_node(v) for v in X], [to_node(v) for v in Y])
+        assert got == ref, (g, X, Y)
+        if not ref:
+            n_not_amenable += 1
+        elif reference_has_proper_directed_path(g, X, Y):
+            n_amenable_with_path += 1
+
+    assert n_not_amenable > 0
+    assert n_amenable_with_path > 0

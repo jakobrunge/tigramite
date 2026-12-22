@@ -1,6 +1,6 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -10,7 +10,9 @@ import numpy as np
 import sys
 import warnings
 
-from tigramite.independence_tests.independence_tests_base import CondIndTest
+from tigramite.independence_tests.parcorr import _regression_residuals
+from tigramite.independence_tests.independence_tests_base import (
+    CondIndTest, _information_criterion)
 
 class ParCorrMult(CondIndTest):
     r"""Partial correlation test for multivariate X and Y.
@@ -26,13 +28,14 @@ class ParCorrMult(CondIndTest):
     .. math::  X & =  Z \beta_X + \epsilon_{X} \\
         Y & =  Z \beta_Y + \epsilon_{Y}
 
-    using OLS regression. Then different measures for the dependency among the residuals 
-    can be used. Currently only a test for zero correlation on the maximum of the residuals' 
-    correlation is performed.
+    using OLS regression. Then different measures for the dependency among the residuals
+    can be used: a test for zero correlation on the maximum of the residuals'
+    correlation ('max_corr'), or Wilks' lambda of the canonical correlations of
+    the residuals ('PCCA_WilksLambda').
 
     Parameters
     ----------
-    correlation_type : {'max_corr'}
+    correlation_type : {'max_corr', 'PCCA_WilksLambda'}, optional (default: 'max_corr')
         Which dependency measure to use on residuals.
     **kwargs :
         Arguments passed on to Parent class CondIndTest.
@@ -62,7 +65,7 @@ class ParCorrMult(CondIndTest):
                               return_means=False):
         """Returns residuals of linear multiple regression.
 
-        Performs a OLS regression of the variable indexed by target_var on the
+        Performs an OLS regression of the variable indexed by target_var on the
         conditions Z. Here array is assumed to contain X and Y as the first two
         rows with the remaining rows (if present) containing the conditions Z.
         Optionally returns the estimated regression line.
@@ -90,44 +93,18 @@ class ParCorrMult(CondIndTest):
         resid [, mean] : array-like
             The residual of the regression and optionally the estimated line.
         """
-
-        dim, T = array.shape
-        dim_z = (xyz == 2).sum()
-
-        # Standardize
-        if standardize:
-            array -= array.mean(axis=1).reshape(dim, 1)
-            std = array.std(axis=1)
-            for i in range(dim):
-                if std[i] != 0.:
-                    array[i] /= std[i]
-            if np.any(std == 0.) and self.verbosity > 0:
-                warnings.warn("Possibly constant array!")
-            # array /= array.std(axis=1).reshape(dim, 1)
-            # if np.isnan(array).sum() != 0:
-            #     raise ValueError("nans after standardizing, "
-            #                      "possibly constant array!")
-
-        y = array[np.where(xyz==target_var)[0], :].T.copy()
-
-        if dim_z > 0:
-            z = (array[np.where(xyz==2)[0], :]).T.copy()
-            beta_hat = np.linalg.lstsq(z, y, rcond=None)[0]
-            mean = np.dot(z, beta_hat)
-            resid = y - mean
-        else:
-            resid = y
-            mean = None
-
+        resid, mean = _regression_residuals(
+            array, list(np.where(xyz == target_var)[0]),
+            list(np.where(xyz == 2)[0]),
+            standardize=standardize, verbosity=self.verbosity)
         if return_means:
-            return (np.fastCopyAndTranspose(resid), np.fastCopyAndTranspose(mean))
-
-        return resid.T.copy()
+            return (resid, mean)
+        return resid
 
     def get_dependence_measure(self, array, xyz, data_type=None):
-        """Return multivariate kernel correlation coefficient.
+        """Return multivariate dependency measure.
 
-        Estimated as some dependency measure on the
+        Estimated as the dependency measure of correlation_type on the
         residuals of a linear OLS regression.
 
         Parameters
@@ -138,10 +115,15 @@ class ParCorrMult(CondIndTest):
         xyz : array of ints
             XYZ identifier array of shape (dim,).
 
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
+
         Returns
         -------
         val : float
-            Partial correlation coefficient.
+            Multivariate dependency measure.
         """
 
         dim, T = array.shape
@@ -161,13 +143,18 @@ class ParCorrMult(CondIndTest):
     def compute_wilks_lambda_cca(self, X, Y, num_components=None):
         """
         Compute Wilks Lambda from canonical correlations between X and Y using NumPy.
-        
-        Parameters:
-        - X, Y: Arrays of shape (n_features, n_samples)
-        - num_components: Number of canonical correlations to return (default: all)
-        
-        Returns:
-        - wilks_lambda: Wilks Lambda of canonical correlations
+
+        Parameters
+        ----------
+        X, Y : array of shape (n_features, n_samples)
+            The two sets of variables.
+        num_components : int, optional (default: None)
+            Number of canonical correlations to use. If None, all are used.
+
+        Returns
+        -------
+        wilks_lambda : float
+            Wilks Lambda of the canonical correlations.
         """
 
         # Center variables (per feature)
@@ -195,9 +182,10 @@ class ParCorrMult(CondIndTest):
         # Solve generalized eigenvalue problem
         M = linalg.inv(Cxx) @ Cxy @ linalg.inv(Cyy) @ Cxy.T
 
-        eigvals = np.linalg.eigvalsh(M)
-        eigvals = np.flip(np.real(eigvals))  # sort descending
-        rho_sq = np.abs(np.maximum(eigvals, 0.0))
+        # M is not symmetric, so use eigvals (not eigvalsh); its eigenvalues
+        # are the squared canonical correlations, real and in [0, 1]
+        eigvals = np.sort(np.real(np.linalg.eigvals(M)))[::-1]  # descending
+        rho_sq = np.clip(eigvals, 0.0, 1.0)
 
         if num_components is not None:
             rho_sq = rho_sq[:num_components]
@@ -228,10 +216,11 @@ class ParCorrMult(CondIndTest):
         """
 
         dim, n = array.shape
-        dim_x = (xyz==0).sum()
-        dim_y = (xyz==1).sum()
 
         # Standardize
+        if array.dtype.kind != 'f':
+            # integer data cannot be standardized in place
+            array = array.astype('float64')
         if standardize:
             array -= array.mean(axis=1).reshape(dim, 1)
             std = array.std(axis=1)
@@ -267,7 +256,7 @@ class ParCorrMult(CondIndTest):
         #     # over all dimensions
         #     val = ((x.dot(y.T)/float(n))**2).sum()
         else:
-            raise NotImplementedError("Currently only"
+            raise NotImplementedError("Currently only "
                                       "correlation_type == 'max_corr' and 'PCCA_WilksLambda' implemented.")
 
         return val
@@ -289,6 +278,15 @@ class ParCorrMult(CondIndTest):
 
         value : number
             Value of test statistic for unshuffled estimate.
+
+        return_null_dist : bool
+            Whether to additionally return the full null distribution along
+            with the p-value.
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
 
         Returns
         -------
@@ -313,8 +311,11 @@ class ParCorrMult(CondIndTest):
                                            sig_blocklength=self.sig_blocklength,
                                            verbosity=self.verbosity)
 
-        # pval = (null_dist >= np.abs(value)).mean()
-        pval = float(np.sum(np.abs(null_dist) >= np.abs(value)) + 1) / (self.sig_samples + 1)
+        if self.correlation_type == 'PCCA_WilksLambda':
+            # Smaller Wilks' lambda means stronger dependence
+            pval = float(np.sum(null_dist <= value) + 1) / (self.sig_samples + 1)
+        else:
+            pval = float(np.sum(np.abs(null_dist) >= np.abs(value)) + 1) / (self.sig_samples + 1)
 
         # # Adjust p-value for two-sided measures
         # if pval < 1.:
@@ -374,24 +375,26 @@ class ParCorrMult(CondIndTest):
             if deg_f < 1:
                 pval = np.nan
             else:
-                trafo_val = -(T - dim_z - 0.5 * (dim_x + dim_y + 1)) * np.log(value)
+                # Bartlett's approximation
+                trafo_val = -(T - 1 - dim_z - 0.5 * (dim_x + dim_y + 1)) * np.log(value)
                 dof = dim_x * dim_y
                 pval = 1 - stats.chi2.cdf(trafo_val, dof)     
         else:
-            raise NotImplementedError("Currently only"
+            raise NotImplementedError("Currently only "
                                       "correlation_type == 'max_corr' and 'PCCA_WilksLambda' implemented.")
         
 
         return pval
 
-    def get_model_selection_criterion(self, j, parents, tau_max=0, corrected_aic=False):
-        """Returns Akaike's Information criterion modulo constants.
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns an information criterion (BIC by default) modulo constants.
 
-        Fits a linear model of the parents to each variable in j and returns
-        the average score. Leave-one-out cross-validation is asymptotically
-        equivalent to AIC for ordinary linear regression models. Here used to
-        determine optimal hyperparameters in PCMCI, in particular the
-        pc_alpha value.
+        Fits a linear model of the parents to each component of j and returns
+        the sum of the scores (the criterion of the joint model). AIC is
+        asymptotically equivalent to leave-one-out cross-validation; BIC
+        penalises additional parents more strongly. Used to optimise
+        pc_alpha.
 
         Parameters
         ----------
@@ -405,10 +408,18 @@ class ParCorrMult(CondIndTest):
             Maximum time lag. This may be used to make sure that estimates for
             different lags in X, Z, all have the same sample size.
 
-        Returns:
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
+
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
+
+        Returns
+        -------
         score : float
             Model score.
         """
+
 
         Y = [(j, 0)]
         X = [(j, 0)]   # dummy variable here
@@ -418,68 +429,21 @@ class ParCorrMult(CondIndTest):
                                                     mask_type=self.mask_type,
                                                     return_cleaned_xyz=False,
                                                     do_checks=True,
+                                                    cut_off=cut_off,
                                                     verbosity=self.verbosity)
 
         dim, T = array.shape
 
         y = self._get_single_residuals(array, xyz, target_var=0)
 
-        n_comps = y.shape[0]
         score = 0.
         for y_component in y:
             # Get RSS
             rss = (y_component**2).sum()
-            # Number of parameters
-            p = dim - 1
-            # Get AIC
-            if corrected_aic:
-                comp_score = T * np.log(rss) + 2. * p + (2.*p**2 + 2.*p)/(T - p - 1)
-            else:
-                comp_score = T * np.log(rss) + 2. * p
+            # Number of parameters: parents and intercept
+            p = int(np.sum(xyz == 2)) + 1
+            comp_score = _information_criterion(T * np.log(rss / T), p, T,
+                                                criterion)
             score += comp_score
 
-        score /= float(n_comps)
         return score
-
-
-if __name__ == '__main__':
-    
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    # import numpy as np
-    import timeit
-
-    seed=None
-    random_state = np.random.default_rng(seed=seed)
-    cmi = ParCorrMult(
-            correlation_type='PCCA_WilksLambda',
-            # significance = 'shuffle_test',
-            # sig_samples=1000,
-        )
-
-    samples=5000
-    rate = np.zeros(samples)
-    for i in range(samples):
-        print(i)
-        data = random_state.standard_normal((100, 6))
-        # data[:,2] += -0.3*data[:,0]
-        # data[:,1] += data[:,2]
-        dataframe = DataFrame(data, 
-            # vector_vars={0:[(0,0), (1,0)], 1:[(2,0),(3,0)], 2:[(4,0),(5,0)]}
-            )
-
-        cmi.set_dataframe(dataframe)
-
-        pval = cmi.run_test(
-                X=[(0,0), (1,0), ], 
-                Y=[(2,0),(3, 0)], 
-                # Z=[(5,0)]
-                Z = [(4, 0), (5, 0)]
-                )[1]
-        
-        rate[i] = pval <= 0.05
-
-        # cmi.get_model_selection_criterion(j=0, parents=[(1, 0), (2, 0)], tau_max=0, corrected_aic=False)
-
-        # print(cmi.run_test(X=[(0,0),(1,0)], Y=[(2,0), (3, 0)], Z=[(5,0)]))
-    print(rate.mean())

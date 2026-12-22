@@ -1,18 +1,124 @@
 """Tigramite causal inference for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
 from copy import deepcopy
-import json, warnings, os, pathlib
+import warnings
 import numpy as np
 import sklearn
 import sklearn.linear_model
-import networkx
-from tigramite.data_processing import DataFrame
 from tigramite.pcmci import PCMCI
+from tigramite.warning_codes import _warn
+
+
+def _node_components(dataframe, nodes):
+    """List of (node, component) pairs: each node (var, lag) is expanded to
+    the components of dataframe.vector_vars[var], shifted by lag."""
+    return [((var, lag), (comp_var, comp_lag + lag))
+            for (var, lag) in nodes
+            for (comp_var, comp_lag) in dataframe.vector_vars[var]]
+
+
+def _check_component_overlaps(dataframe, X, Y, conditions=None, Z=None,
+                              extra_groups=None):
+    """Checks that the nodes of X, Y and the conditions do not share
+    components of vector-valued variables, and warns when components of Z
+    are left out because they also belong to X, Y or the conditions.
+
+    Raises a ValueError for shared components: the intervention and
+    conditions arrays have one column per component of each node, and the
+    graph, defined on nodes, would not describe the components correctly.
+    extra_groups is a list of (name, nodes) checked in the same way (used
+    for the mediators and the adjustment set in mediation).
+    """
+    seen = {}
+    groups = [('X', X), ('Y', Y), ('S', conditions or [])] + list(extra_groups or [])
+    for name, nodes in groups:
+        for node, comp in _node_components(dataframe, nodes):
+            if comp in seen:
+                other_name, other_node = seen[comp]
+                raise ValueError(
+                    "Component %s of node %s in %s also belongs to node %s "
+                    "in %s. The nodes of X, Y and S (in Wright's method: a "
+                    "node and its parents; in mediation: also M and Z) must "
+                    "not share components of vector-valued variables." % (str(comp), str(node), name,
+                                                  str(other_node), other_name))
+            seen[comp] = (name, node)
+    dropped = [(node, comp) for node, comp in _node_components(dataframe, Z or [])
+               if comp in seen]
+    if dropped:
+        warnings.warn(
+            "Components of the adjustment set also belong to X, Y or S and are "
+            "left out of the adjustment set: %s (node, component)."
+            % ", ".join(str(d) for d in dropped))
+
+
+def _warn_few_samples(n_regressors, T):
+    """Warns if a regression with an intercept has fewer than one degree of
+    freedom (T - n_regressors - 1 < 1). Regularised estimators can still fit
+    such a model, so this is a warning, not an error."""
+    if T - n_regressors - 1 < 1:
+        _warn('TG108', stacklevel=3, n_regressors=n_regressors, n_samples=T)
+
+
+def _as_column(predicted):
+    """Turns 1d predictions of a model fitted on a single target into a
+    column of shape (n, 1); a tuple (e.g., mean and standard deviation) is
+    converted element by element."""
+    if isinstance(predicted, tuple):
+        return tuple(_as_column(p) for p in predicted)
+    predicted = np.asarray(predicted)
+    if predicted.ndim == 1:
+        return predicted.reshape(-1, 1)
+    return predicted
+
+
+def _all_simple_paths(adjacency, source, target):
+    """Enumerate all simple paths from source to target in a directed graph
+    given by the time series graph (TSG) adjacency matrices used in mediation
+    analysis. An edge ``u -> v`` exists iff
+    ``adjacency[u, v] != 0``. A simple path does not revisit any node, so
+    self-loops are ignored. Yields paths as lists of node indices.
+
+    Parameters
+    ----------
+    adjacency : array of shape (n, n)
+        Square adjacency matrix; nonzero entries denote directed edges.
+    source : int
+        Index of the start node.
+    target : int
+        Index of the end node.
+
+    Returns
+    -------
+    paths : list of list of int
+        All simple paths from source to target.
+    """
+    adjacency = np.asarray(adjacency)
+    successors = [np.nonzero(adjacency[u])[0].tolist()
+                  for u in range(adjacency.shape[0])]
+    paths = []
+    if source == target:
+        return [[source]]
+    visited = [source]
+    on_path = {source}
+    stack = [iter(successors[source])]
+    while stack:
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            on_path.discard(visited.pop())
+        elif child == target:
+            paths.append(visited + [target])
+        elif child not in on_path:
+            visited.append(child)
+            on_path.add(child)
+            stack.append(iter(successors[child]))
+    return paths
+
 
 class Models():
     """Base class for time series models.
@@ -38,13 +144,14 @@ class Models():
         If None, model is used.
     data_transform : sklearn preprocessing object, optional (default: None)
         Used to transform data prior to fitting. For example,
-        sklearn.preprocessing.StandardScaler for simple standardization. The
+        sklearn.preprocessing.StandardScaler for simple standardization. It
+        should act on each variable separately, as StandardScaler does. The
         fitted parameters are stored. Note that the inverse_transform is then
         applied to the predicted data.
     mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
         Masking mode: Indicators for which variables in the dependence
         measure I(X; Y | Z) the samples should be masked. If None, the mask
-        is not used. Explained in tutorial on masking and missing values.
+        is not used. Explained in the tutorial on masking and missing values.
     verbosity : int, optional (default: 0)
         Level of verbosity.
     """
@@ -87,9 +194,9 @@ class Models():
                 return_data=False):
         """Fit time series model.
 
-        For each variable in selected_variables, the sklearn model is fitted
-        with :math:`y` given by the target variable(s), and :math:`X` given by its
-        parents. The fitted model class is returned for later use.
+        The sklearn model is fitted with :math:`y` given by the target
+        variable(s) Y, and :math:`X` given by X, Z and the conditions. The
+        fit results are returned for later use.
 
         Parameters
         ----------
@@ -98,14 +205,15 @@ class Models():
         conditions : list of tuples.
             Conditions for estimating conditional causal effects.
         tau_max : int, optional (default: None)
-            Maximum time lag. If None, the maximum lag in all_parents is used.
+            Maximum time lag. If None, the maximum lag in X, Z and conditions
+            is used.
         cut_off : {'max_lag_or_tau_max', '2xtau_max', 'max_lag'}
-            How many samples to cutoff at the beginning. The default is
+            How many samples to cut off at the beginning. The default is
             'max_lag_or_tau_max', which uses the maximum of tau_max and the
             conditions. This is useful to compare multiple models on the same
             sample. Other options are '2xtau_max', which guarantees that MCI
             tests are all conducted on the same samples. Last, 'max_lag' uses
-            as much samples as possible.
+            as many samples as possible.
         empty_predictors_function : function
             Function to apply to y if no predictors are given.
         return_data : bool, optional (default: False)
@@ -128,8 +236,9 @@ class Models():
             conditions = []
         self.conditions = conditions
 
-        if Z is not None:
-            Z = [z for z in Z if z not in conditions]
+        if Z is None:
+            Z = []
+        Z = [z for z in Z if z not in conditions]
 
         self.Z = Z
 
@@ -137,6 +246,11 @@ class Models():
         # lenS = len(self.conditions)
         self.lenX = get_vectorized_length(self.X)
         self.lenS = get_vectorized_length(self.conditions)
+
+        # With vector_vars, intervention_data and conditions_data have one
+        # column per component of each node: no shared components
+        _check_component_overlaps(self.dataframe, self.X, self.Y,
+                                  conditions=self.conditions, Z=self.Z)
 
         self.cut_off = cut_off
 
@@ -152,7 +266,7 @@ class Models():
             self.tau_max = tau_max
             if self.tau_max < max_lag:
                 raise ValueError("tau_max = %d, but must be at least "
-                                 " max_lag = %d"
+                                 "max_lag = %d"
                                  "" % (self.tau_max, max_lag))
 
         # Construct array of shape (var, time)
@@ -184,8 +298,9 @@ class Models():
                 S_transform.fit(array[s_indices, :].T) 
                 self.fitted_data_transform['S'] = S_transform
 
-            # Now transform whole array
-            # TODO: Rather concatenate transformed arrays
+            # Now transform the whole array. For transforms that act on each
+            # variable separately (such as StandardScaler) this equals
+            # transforming X, Y and S separately with the transforms above.
             all_transform = deepcopy(self.data_transform)
             array = all_transform.fit_transform(X=array.T).T
 
@@ -210,14 +325,24 @@ class Models():
                 def predict(self, X):
                     return self.result
             a_model = EmptyPredictorModel()
-        
-        a_model.fit(X=predictor_array, y=target_array)
+        else:
+            _warn_few_samples(predictor_array.shape[1], predictor_array.shape[0])
+
+        # A single target is passed as a 1d array, as scikit-learn expects (a
+        # column vector gives a DataConversionWarning in some estimators). The
+        # predictions are turned back into a column, so shapes do not change.
+        single_target = predictor_array.size > 0 and target_array.shape[1] == 1
+        if single_target:
+            a_model.fit(X=predictor_array, y=target_array.ravel())
+        else:
+            a_model.fit(X=predictor_array, y=target_array)
         
         # Cache the results
         fit_results = {}
         fit_results['observation_array'] = array
         fit_results['xyz'] = xyz
         fit_results['model'] = a_model
+        fit_results['single_target'] = single_target
         # Cache the data transform
         fit_results['fitted_data_transform'] = self.fitted_data_transform
 
@@ -243,7 +368,7 @@ class Models():
         ----------
         intervention_data : numpy array
             Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
-        conditions_data : data object, optional
+        conditions_data : numpy array, optional
             Numpy array of shape (n_interventions, len(S)) that contains the S=s values.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function (model and
@@ -270,7 +395,7 @@ class Models():
             raise ValueError("intervention_data.shape[1] must be len(X).")
 
         if conditions_data is not None:
-            if conditions_data.shape[1] != len(self.conditions):
+            if conditions_data.shape[1] != self.lenS:
                 raise ValueError("conditions_data.shape[1] must be len(S).")
             if conditions_data.shape[0] != intervention_data.shape[0]:
                 raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
@@ -330,6 +455,8 @@ class Models():
 
             predicted_vals = self.fit_results['model'].predict(
                                                     X=predictor_array, **pred_params)
+            if self.fit_results.get('single_target', False):
+                predicted_vals = _as_column(predicted_vals)
 
             if self.conditions is not None and conditions_data is not None:
 
@@ -340,11 +467,18 @@ class Models():
                 else:
                     predicted_vals_here = predicted_vals
                 
-                a_conditional_model.fit(X=s_array, y=predicted_vals_here)
+                single_column = (np.ndim(predicted_vals_here) == 2
+                                 and np.shape(predicted_vals_here)[1] == 1)
+                if single_column:
+                    a_conditional_model.fit(X=s_array, y=np.ravel(predicted_vals_here))
+                else:
+                    a_conditional_model.fit(X=s_array, y=predicted_vals_here)
                 self.fit_results['conditional_model'] = a_conditional_model
 
                 predicted_vals = a_conditional_model.predict(
                     X=conditions_data[index].reshape(1, self.lenS), **pred_params)   # was conditions_data before
+                if single_column:
+                    predicted_vals = _as_column(predicted_vals)
 
             if transform_interventions_and_prediction and fitted_data_transform is not None:
                 predicted_vals = fitted_data_transform['Y'].inverse_transform(X=predicted_vals).squeeze()
@@ -393,17 +527,17 @@ class Models():
             Dictionary of form {0:[(0, -1), (3, 0), ...], 1:[], ...} containing
             the parents estimated with PCMCI.
         selected_variables : list of integers, optional (default: range(N))
-            Specify to estimate parents only for selected variables. If None is
-            passed, parents are estimated for all variables.
+            Specify to fit models only for selected variables. If None is
+            passed, models are fitted for all variables.
         tau_max : int, optional (default: None)
             Maximum time lag. If None, the maximum lag in all_parents is used.
         cut_off : {'max_lag_or_tau_max', '2xtau_max', 'max_lag'}
-            How many samples to cutoff at the beginning. The default is
+            How many samples to cut off at the beginning. The default is
             'max_lag_or_tau_max', which uses the maximum of tau_max and the
             conditions. This is useful to compare multiple models on the same
             sample. Other options are '2xtau_max', which guarantees that MCI
             tests are all conducted on the same samples. Last, 'max_lag' uses
-            as much samples as possible.
+            as many samples as possible.
         empty_predictors_function : function
             Function to apply to y if no predictors are given.
         return_data : bool, optional (default: False)
@@ -434,7 +568,7 @@ class Models():
             self.tau_max = tau_max
             if self.tau_max < max_parents_lag:
                 raise ValueError("tau_max = %d, but must be at least "
-                                 " max_parents_lag = %d"
+                                 "max_parents_lag = %d"
                                  "" % (self.tau_max, max_parents_lag))
         # Initialize the fit results
         fit_results = {}
@@ -467,6 +601,7 @@ class Models():
             # Copy and fit the model if there are any parents for this variable to fit
             a_model = deepcopy(self.model)
             if dim_z > 0:
+                _warn_few_samples(dim_z, T)
                 a_model.fit(X=array[2:].T, y=array[1])
             else:
                 # Just fit default (eg, mean)
@@ -506,7 +641,7 @@ class Models():
     def get_val_matrix(self):
         """Returns the coefficient array for different lags for linear model.
 
-        Requires fit_model() before. An entry val_matrix[i,j,tau] gives the
+        Requires fit_full_model() before. An entry val_matrix[i,j,tau] gives the
         coefficient of the link from i to j at lag tau, including tau=0.
 
         Returns
@@ -543,20 +678,20 @@ class Models():
             `cut_off` below.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
-        cut_off : {'2xtau_max', 'max_lag', 'max_lag_or_tau_max'}
-            How many samples to cutoff at the beginning. The default is
-            '2xtau_max', which guarantees that MCI tests are all conducted on
-            the same samples.  For modeling, 'max_lag_or_tau_max' can be used,
-            which uses the maximum of tau_max and the conditions, which is
-            useful to compare multiple models on the same sample. Last,
-            'max_lag' uses as much samples as possible.
+        cut_off : {'max_lag_or_tau_max', '2xtau_max', 'max_lag'}
+            How many samples to cut off at the beginning. The default is
+            'max_lag_or_tau_max', which uses the maximum of tau_max and the
+            conditions. This is useful to compare multiple models on the same
+            sample. Other options are '2xtau_max', which guarantees that MCI
+            tests are all conducted on the same samples. Last, 'max_lag' uses
+            as many samples as possible.
 
         Returns
         -------
         Results from prediction.
         """
 
-        if hasattr(self, 'selected_variables'):
+        if getattr(self, 'selected_variables', None) is not None:
             target_list = self.selected_variables
         else:
             raise ValueError("Model not yet fitted.")
@@ -620,56 +755,76 @@ class Models():
     def get_residuals_cov_mean(self, new_data=None, pred_params=None):
         r"""Returns covariance and means of residuals from fitted model.
 
-        Residuals are available as self.residuals.
+        Residuals are available as self.residuals. They are computed on the
+        time steps used in the fits of all variables (requires
+        ``fit_full_model(..., return_data=True)`` with the default
+        ``cut_off='max_lag_or_tau_max'``).
 
         Parameters
         ----------
-        new_data : data object, optional
-            New Tigramite dataframe object with optional new mask. Note that
-            the data will be cut off according to cut_off, see parameter
-            `cut_off` below.
+        new_data : None
+            Not supported: the residuals are always computed on the data the
+            model was fitted on. To get residuals of other data, fit the model
+            on those data. Kept for compatibility; anything other than None
+            raises a ValueError.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
 
         Returns
         -------
-        Results from prediction.
+        cov : array of shape (N, N)
+            Covariance matrix of the residuals.
+        mean : array of shape (N,)
+            Means of the residuals.
         """
+
+        if new_data is not None:
+            raise ValueError("get_residuals_cov_mean does not support "
+                             "new_data: the residuals are computed on the "
+                             "data the model was fitted on. Fit the model on "
+                             "the new data instead.")
 
         assert self.dataframe.analysis_mode == 'single'
 
-        N = self.dataframe.N
         T = self.dataframe.T[0]
 
-        # Get overlapping samples
+        # Time steps of the samples used in the fit of each variable, in the
+        # order of the samples (and hence of the predictions), and the time
+        # steps used for all variables
         used_indices = {}
-        overlapping = set(list(range(0, T)))
+        overlapping = np.arange(T)
         for j in self.all_parents:
             if self.fit_results[j] is not None:
                 if 'used_indices' not in self.fit_results[j]:
-                    raise ValueError("Run ")
-                used_indices[j] = set(self.fit_results[j]['used_indices'][0])
-                overlapping = overlapping.intersection(used_indices[j])
-
-        overlapping = sorted(list(overlapping))
+                    raise ValueError("Run fit_full_model with "
+                                     "return_data=True first.")
+                used_indices[j] = np.asarray(
+                    self.fit_results[j]['used_indices'][0], dtype='int')
+                overlapping = np.intersect1d(overlapping, used_indices[j])
 
         if len(overlapping) <= 10:
-            raise ValueError("Less than 10 overlapping samples due to masking and/or missing values,"
+            raise ValueError("At most 10 overlapping samples due to masking and/or missing values;"
                              " cannot compute residual covariance!")
 
-        predicted = self.predict_full_model(new_data=new_data,
-                                            pred_params=pred_params,
+        predicted = self.predict_full_model(pred_params=pred_params,
                                             cut_off='max_lag_or_tau_max')
 
         # Residuals only exist after tau_max
         residuals = self.dataframe.values[0].copy()
 
-        for index, j in enumerate([j for j in self.all_parents]): # if len(parents[j]) > 0]):
-            residuals[list(used_indices[j]), j] -= predicted[index]
-        
+        # predict_full_model returns the predictions in the order of
+        # selected_variables, which need not be the order of all_parents
+        target_list = list(self.selected_variables)
+        for j in used_indices:
+            index = target_list.index(j)
+            if len(predicted[index]) != len(used_indices[j]):
+                raise ValueError("The predictions of variable %s do not match "
+                                 "the samples of its fit; fit the model with "
+                                 "cut_off='max_lag_or_tau_max'." % j)
+            residuals[used_indices[j], j] -= predicted[index]
+
         overlapping_residuals = residuals[overlapping]
 
-        len_residuals = len(overlapping_residuals)
 
         cov = np.cov(overlapping_residuals, rowvar=0)
         mean = np.mean(overlapping_residuals, axis=0)   # residuals should have zero mean due to prediction including constant
@@ -707,7 +862,7 @@ class LinearMediation(Models):
 
     Here the link coefficient of :math:`X_{t-2} \to Z_t` is zero while the
     causal effect is 0.25. MCE through :math:`Y` is 0.25 implying that *all*
-    of the the CE is explained by :math:`Y`. ACE from :math:`X` is 0.37 since it
+    of the CE is explained by :math:`Y`. ACE from :math:`X` is 0.37 since it
     has CE 0.5 on :math:`Y` and 0.25 on :math:`Z`.
 
     Examples
@@ -753,7 +908,7 @@ class LinearMediation(Models):
     mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
         Masking mode: Indicators for which variables in the dependence
         measure I(X; Y | Z) the samples should be masked. If None, the mask
-        is not used. Explained in tutorial on masking and missing values.
+        is not used. Explained in the tutorial on masking and missing values.
     verbosity : int, optional (default: 0)
         Level of verbosity.
     """
@@ -825,9 +980,9 @@ class LinearMediation(Models):
             boot_blocklength=1,
             seed=None,
             boot_samples=100):
-        """Fits boostrap-versions of Phi, Psi, etc.
+        """Fits bootstrap-versions of Phi, Psi, etc.
 
-        Random draws are generated
+        Random draws are generated.
 
         Parameters
         ----------
@@ -894,7 +1049,7 @@ class LinearMediation(Models):
         function_args : dict
             Optional function arguments.
         conf_lev : float
-            Confidence interval.
+            Confidence level.
 
         Returns
         -------
@@ -1031,7 +1186,7 @@ class LinearMediation(Models):
     def _get_psi_k(self, phi, k):
         """Returns the linear causal effect matrices excluding variable k.
 
-        Essentially, this blocks all path through parents of variable k
+        Essentially, this blocks all paths through parents of variable k
         at any lag.
 
         Parameters
@@ -1050,7 +1205,7 @@ class LinearMediation(Models):
         psi_k = np.zeros((self.tau_max + 1, self.N, self.N))
         
         phi_k = np.copy(phi)
-        if isinstance(k, int):
+        if isinstance(k, (int, np.integer)):
             phi_k[:, k, :] = 0.
         else:
             for k_here in k:
@@ -1201,7 +1356,9 @@ class LinearMediation(Models):
         """
         joint_ce_matrix = np.zeros((self.tau_max + 1, self.tau_max + 1))
         for tauj in range(self.tau_max + 1):
-            joint_ce_matrix[tauj:, tauj] = self.all_psi_k[i, tauj:, j, i][::-1]
+            # effect of i at t-taui on j at t-tauj: lag taui - tauj
+            joint_ce_matrix[tauj:, tauj] = self.all_psi_k[
+                i, :self.tau_max + 1 - tauj, j, i]
 
         return joint_ce_matrix
 
@@ -1226,7 +1383,7 @@ class LinearMediation(Models):
         -------
         mce : float
         """
-        if isinstance(k, int):
+        if isinstance(k, (int, np.integer)):
             effect_without_k = self.all_psi_k[k, abs(tau), j, i]
         else:
             effect_without_k = self._get_psi_k(self.phi, k=k)[abs(tau), j, i]
@@ -1298,8 +1455,10 @@ class LinearMediation(Models):
         joint_mce : array of shape (tau_max + 1)
             Mediated causal effect from each lag [t, ..., t-tau_max] of i on j through k.
         """
-        if isinstance(k, int):
-            k_here = [k]
+        if isinstance(k, (int, np.integer)):
+            k_here = [int(k)]
+        else:
+            k_here = list(k)
 
         effect_without_k = self._get_psi_k(self.phi, k=[i] + k_here)
 
@@ -1326,7 +1485,7 @@ class LinearMediation(Models):
 
         Returns
         -------
-        ace :float
+        ace : float
             Average Causal Effect.
         """
 
@@ -1436,7 +1595,7 @@ class LinearMediation(Models):
                  exclude_k=True, exclude_self_effects=True):
         """Returns the average mediated causal effect.
 
-        This is the Average Mediated Causal Effect (AMCE) through a variable k
+        This is the Average Mediated Causal Effect (AMCE) through a variable k.
         With lag_mode='absmax' this is based on the lag of maximum CE for each
         pair.
 
@@ -1490,7 +1649,7 @@ class LinearMediation(Models):
                      exclude_k=True, exclude_self_effects=True):
         """Returns the average mediated causal effect.
 
-        This is the Average Mediated Causal Effect (AMCE) through all variables
+        This is the Average Mediated Causal Effect (AMCE) through all variables.
         With lag_mode='absmax' this is based on the lag of maximum CE for each
         pair.
 
@@ -1524,16 +1683,15 @@ class LinearMediation(Models):
         """Returns the matrix of linear coefficients.
 
         Requires fit_model() before. An entry val_matrix[i,j,tau] gives the
-        coefficient of the link from i to j at lag tau. Lag=0 is always set
-        to zero for LinearMediation, use Models class for contemporaneous 
-        models.
+        coefficient of the link from i to j at lag tau, including tau=0
+        (contemporaneous links).
 
         Parameters
         ----------
         symmetrize : bool
             If True, the lag-zero entries will be symmetrized such that
             no zeros appear. Useful since other parts of tigramite 
-            through an error for non-symmetric val_matrix, eg plotting.
+            throw an error for non-symmetric val_matrix, eg plotting.
 
         Returns
         -------
@@ -1544,7 +1702,7 @@ class LinearMediation(Models):
         N = val_matrix.shape[0]
 
         if symmetrize:
-            # Symmetrize since otherwise other parts of tigramite through an error
+            # Symmetrize since otherwise other parts of tigramite throw an error
             for i in range(N):
                 for j in range(N):
                     if val_matrix[i,j, 0] == 0.:
@@ -1553,11 +1711,29 @@ class LinearMediation(Models):
         return val_matrix
 
     def net_to_tsg(self, row, lag, max_lag):
-        """Helper function to translate from network to time series graph."""
+        """Helper function to translate from network to time series graph.
+
+        Parameters
+        ----------
+        row : int
+            Variable index.
+        lag : int
+            Time step index within the time series graph.
+        max_lag : int
+            Number of time steps per variable in the time series graph.
+        """
         return row * max_lag + lag
 
     def tsg_to_net(self, node, max_lag):
-        """Helper function to translate from time series graph to network."""
+        """Helper function to translate from time series graph to network.
+
+        Parameters
+        ----------
+        node : int
+            Node index in the time series graph.
+        max_lag : int
+            Number of time steps per variable in the time series graph.
+        """
         row = node // max_lag
         lag = node % max_lag
         return (row, -lag)
@@ -1565,15 +1741,14 @@ class LinearMediation(Models):
     def get_tsg(self, link_matrix, val_matrix=None, include_neighbors=False):
         """Returns time series graph matrix.
 
-        Constructs a matrix of shape (N*tau_max, N*tau_max) from link_matrix.
-        This matrix can be used for plotting the time series graph and analyzing
-        causal pathways.
+        Constructs a matrix of shape (N*(tau_max+2), N*(tau_max+2)) from
+        link_matrix. This matrix can be used for plotting the time series graph
+        and analyzing causal pathways.
 
         Parameters
         ----------
-        link_matrix : bool array-like, optional (default: None)
+        link_matrix : bool array-like
             Matrix of significant links. Must be of same shape as val_matrix.
-            Either sig_thres or link_matrix has to be provided.
         val_matrix : array_like
             Matrix of shape (N, N, tau_max+1) containing test statistic values.
         include_neighbors : bool, optional (default: False)
@@ -1581,7 +1756,7 @@ class LinearMediation(Models):
 
         Returns
         -------
-        tsg : array of shape (N*tau_max, N*tau_max)
+        tsg : array of shape (N*(tau_max+2), N*(tau_max+2))
             Time series graph matrix.
         """
 
@@ -1629,7 +1804,6 @@ class LinearMediation(Models):
             Dictionary of matrices for coloring mediation graph plots.
         """
 
-        path_link_matrix = np.zeros((self.N, self.N, self.tau_max + 1))
         path_val_matrix = np.zeros((self.N, self.N, self.tau_max + 1))
 
         # Get mediation of path variables
@@ -1643,7 +1817,7 @@ class LinearMediation(Models):
         max_lag = link_matrix.shape[2] + 1
 
         # include_neighbors = False because True would allow
-        # --> o -- motifs in networkx.all_simple_paths as paths, but
+        # --> o -- motifs in _all_simple_paths as paths, but
         # these are blocked...
         tsg = self.get_tsg(link_matrix, val_matrix=val_matrix,
                            include_neighbors=False)
@@ -1659,16 +1833,15 @@ class LinearMediation(Models):
 
         tsg_path_val_matrix = np.zeros(tsg.shape)
 
-        graph = networkx.DiGraph(tsg)
         pathways = []
 
-        for path in networkx.all_simple_paths(graph,
-                                              source=self.net_to_tsg(i,
-                                                                     max_lag - tau - 1,
-                                                                     max_lag),
-                                              target=self.net_to_tsg(j,
-                                                                     max_lag - 0 - 1,
-                                                                     max_lag)):
+        for path in _all_simple_paths(tsg,
+                                      source=self.net_to_tsg(i,
+                                                             max_lag - tau - 1,
+                                                             max_lag),
+                                      target=self.net_to_tsg(j,
+                                                             max_lag - 0 - 1,
+                                                             max_lag)):
             pathways.append([self.tsg_to_net(p, max_lag) for p in path])
             for ip, p in enumerate(path[1:]):
                 tsg_path_val_matrix[path[ip], p] = tsg[path[ip], p]
@@ -1690,7 +1863,7 @@ class LinearMediation(Models):
         return graph_data
 
 
-class Prediction(Models, PCMCI):
+class Prediction(Models):
     r"""Prediction class for time series models.
 
     Allows to fit and predict from any sklearn model. The optimal predictors can
@@ -1704,9 +1877,9 @@ class Prediction(Models, PCMCI):
         yielding a numpy array of shape (observations T, variables N) and
         optionally a mask of the same shape and a missing values flag.
     train_indices : array-like
-        Either boolean array or time indices marking the training data.
+        Time indices marking the training data.
     test_indices : array-like
-        Either boolean array or time indices marking the test data.
+        Time indices marking the test data.
     prediction_model : sklearn model object
         For example, sklearn.linear_model.LinearRegression() for a linear
         regression model.
@@ -1768,22 +1941,18 @@ class Prediction(Models, PCMCI):
         self.train_indices = train_indices
         self.test_indices = test_indices
 
-        # Setup the PCMCI instance
+        # Set up the PCMCI instance
         if cond_ind_test is not None:
             # Force the masking
             cond_ind_test.set_mask_type('y')
             cond_ind_test.verbosity = verbosity
-            # PCMCI.__init__(self,
-            #                dataframe=self.dataframe,
-            #                cond_ind_test=cond_ind_test,
-            #                verbosity=verbosity)
             self.pcmci = PCMCI(dataframe=self.dataframe,
                                cond_ind_test=cond_ind_test,
                                verbosity=verbosity)
 
         # Set the member variables
         self.cond_ind_test = cond_ind_test
-        # Initialize member varialbes that are set outside
+        # Initialize member variables that are set outside
         self.target_predictors = None
         self.selected_targets = None
         self.fitted_model = None
@@ -1799,22 +1968,25 @@ class Prediction(Models, PCMCI):
                        max_combinations=1):
         """Estimate predictors using PC1 algorithm.
 
-        Wrapper around PCMCI.run_pc_stable that estimates causal predictors.
+        Wrapper around PCMCI.run_pc1_phase that estimates causal predictors.
         The lead time can be specified by ``steps_ahead``.
 
         Parameters
         ----------
         selected_targets : list of ints, optional (default: None)
             List of variables to estimate predictors of. If None, predictors of
-            all variables are estimated.
+            all variables are estimated. Other variables get an empty list of
+            predictors.
         selected_links : dict or None
             Dictionary of form {0:[(0, -1), (3, -2), ...], 1:[], ...}
-            specifying whether only selected links should be tested. If None is
-            passed, all links are tested
+            specifying which links should be tested. Only the listed links
+            with lags from steps_ahead to tau_max are tested, and a target that
+            is not a key gets no links. If None is passed, all links with lags
+            from steps_ahead to tau_max are tested.
         steps_ahead : int, default: 1
             Minimum time lag to test. Useful for multi-step ahead predictions.
         tau_max : int, default: 1
-            Maximum time lag. Must be larger or equal to tau_min.
+            Maximum time lag. Must be larger than or equal to steps_ahead.
         pc_alpha : float or list of floats, default: 0.2
             Significance level in algorithm. If a list or None is passed, the
             pc_alpha level is optimized for every variable across the given
@@ -1835,22 +2007,34 @@ class Prediction(Models, PCMCI):
             containing estimated predictors.
         """
 
-        if selected_links is not None:
-            link_assumptions = {}
-            for j in selected_links.keys():
-                link_assumptions[j] = {(i, -tau):"-?>" for i in range(self.N) for tau in range(1, tau_max+1)}
-        else:
-            link_assumptions = None
-
         # Ensure an independence model is given
         if self.cond_ind_test is None:
             raise ValueError("No cond_ind_test given!")
+        if selected_targets is None:
+            selected_targets = range(self.N)
+        else:
+            for j in selected_targets:
+                if j not in range(self.N):
+                    raise ValueError("selected_targets contains %s, which is "
+                                     "not a variable index in 0..%d."
+                                     % (j, self.N - 1))
         # Set the selected variables
-        self.selected_variables = range(self.N)
-        if selected_targets is not None:
-            self.selected_variables = selected_targets
-        
-        predictors = self.pcmci.run_pc_stable(link_assumptions=link_assumptions,
+        self.selected_variables = selected_targets
+
+        # Only lagged links from lag steps_ahead to tau_max are tested. Targets
+        # that are not selected get no links, and with selected_links only
+        # the listed links are tested.
+        lags = range(max(1, steps_ahead), tau_max + 1)
+        link_assumptions = {j: {} for j in range(self.N)}
+        for j in selected_targets:
+            if selected_links is None:
+                links_j = [(i, -tau) for i in range(self.N) for tau in lags]
+            else:
+                links_j = [(i, lag) for (i, lag) in selected_links.get(j, [])
+                           if -lag in lags]
+            link_assumptions[j] = {link: "-?>" for link in links_j}
+
+        predictors = self.pcmci.run_pc1_phase(link_assumptions=link_assumptions,
                                         tau_min=steps_ahead,
                                         tau_max=tau_max,
                                         save_iterations=False,
@@ -1945,13 +2129,13 @@ class Prediction(Models, PCMCI):
             `cut_off` below.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
-        cut_off : {'2xtau_max', 'max_lag', 'max_lag_or_tau_max'}
-            How many samples to cutoff at the beginning. The default is
-            '2xtau_max', which guarantees that MCI tests are all conducted on
-            the same samples.  For modeling, 'max_lag_or_tau_max' can be used,
-            which uses the maximum of tau_max and the conditions, which is
-            useful to compare multiple models on the same sample. Last,
-            'max_lag' uses as much samples as possible.
+        cut_off : {'max_lag_or_tau_max', '2xtau_max', 'max_lag'}
+            How many samples to cut off at the beginning. The default is
+            'max_lag_or_tau_max', which uses the maximum of tau_max and the
+            conditions. This is useful to compare multiple models on the same
+            sample. Other options are '2xtau_max', which guarantees that MCI
+            tests are all conducted on the same samples. Last, 'max_lag' uses
+            as many samples as possible.
 
         Returns
         -------
@@ -2050,208 +2234,3 @@ class Prediction(Models, PCMCI):
     def get_test_array(self, j):
         """Returns test array for variable j."""
         return self.stored_test_array[j]
-
-if __name__ == '__main__':
-   
-    import tigramite
-    import tigramite.data_processing as pp
-    from tigramite.toymodels import structural_causal_processes as toys
-    from tigramite.independence_tests.parcorr import ParCorr
-    import tigramite.plotting as tp
-
-    from sklearn.linear_model import LinearRegression, LogisticRegression
-    from sklearn.multioutput import MultiOutputRegressor
-
-    def lin_f(x): return x
- 
-
-    T = 1000
-    def lin_f(x): return x
-    auto_coeff = 0.
-    coeff = 2.
-    links = {
-            0: [((0, -1), auto_coeff, lin_f)], 
-            1: [((1, -1), auto_coeff, lin_f), ((0, 0), coeff, lin_f)],
-            }
-    data, nonstat = toys.structural_causal_process(links, T=T, 
-                                noises=None, seed=7)
-
-    # data[:,1] = data[:,1] > 0.
-
-    # # Create some missing values
-    # data[-10:,:] = 999.
-    # var_names = range(2)
-
-    # graph = np.array([['', '-->'],
-    #                   ['<--', '']], 
-    #                   dtype='<U3')
-    print(data, data.mean(axis=0))
-    dataframe = pp.DataFrame(data,
-                    # vector_vars={0:[(0,0), (1,0)], 1:[(2,0), (3,0)]}
-                    ) 
-    graph = toys.links_to_graph(links, tau_max=4)
-    
-    # # We are interested in lagged total effect of X on Y
-    X = [(0, 0), (0, -1)]
-    Y = [(1, 0), (1, -1)]
-
-    model = Models(dataframe=dataframe, 
-        model = LinearRegression(),
-        # model = LogisticRegression(),
-        # model = MultiOutputRegressor(LogisticRegression()),
-
-        )
-
-    model.get_general_fitted_model( 
-                    Y=Y, X=X, Z=[(0, -2)],
-                    conditions=[(0, -3)],
-                    tau_max=7,
-                    cut_off='tau_max',
-                    empty_predictors_function=np.mean,
-                    return_data=False)
-
-    # print(model.fit_results[(1, 0)]['model'].coef_)
-
-    dox_vals = np.array([0.])   #np.linspace(-1., 1., 1)
-    intervention_data = np.tile(dox_vals.reshape(len(dox_vals), 1), len(X))
-
-    conditions_data = np.tile(1. + dox_vals.reshape(len(dox_vals), 1), 1)
-
-    def aggregation_func(x, axis=0, bins=2):
-        x = x.astype('int64')
-        return np.apply_along_axis(np.bincount, axis=axis, arr=x, minlength=bins).T
-    aggregation_func = np.mean
-
-    pred = model.get_general_prediction(
-                intervention_data=intervention_data,
-                conditions_data=conditions_data,
-                pred_params=None,
-                transform_interventions_and_prediction=False,
-                return_further_pred_results=False,
-                aggregation_func=aggregation_func,
-                )
-
-    print("\n", pred)
-
-    # T = 1000
-    
-    # links = {0: [((0, -1), 0.9, lin_f)],
-    #          1: [((1, -1), 0.9, lin_f), ((0, 0), -0.8, lin_f)],
-    #          2: [((2, -1), 0.9, lin_f), ((0, 0), 0.9, lin_f),  ((1, 0), 0.8, lin_f)],
-    #          # 3: [((3, -1), 0.9, lin_f), ((1, 0), 0.8, lin_f),  ((2, 0), -0.9, lin_f)]
-    #          }
-    # # noises = [np.random.randn for j in links.keys()]
-    # data, nonstat = toys.structural_causal_process(links, T=T, noises=None, seed=7)
-
-    # missing_flag = 999
-    # for i in range(0, 20):
-    #     data[i::100] = missing_flag
-
-    # # mask = data>0
-
-    # parents = toys._get_true_parent_neighbor_dict(links)
-    # dataframe = pp.DataFrame(data,  missing_flag = missing_flag)
-
-
-
-    # model = LinearRegression()
-    # model.fit(X=np.random.randn(10,2), y=np.random.randn(10))
-    # model.predict(X=np.random.randn(10,2)[:,2:])
-    # sys.exit(0)
-
-    # med = LinearMediation(dataframe=dataframe, #mask_type='y',
-    #     data_transform=None)
-    # med.fit_model(all_parents=parents, tau_max=None,  return_data=True)
-
-    # print(med.get_residuals_cov_mean())
-
-    # med.fit_model_bootstrap( 
-    #             boot_blocklength='cube_root',
-    #             seed = 42,
-    #             )
-
-    # # print(med.get_val_matrix())
-
-    # print (med.get_ce(i=0, tau=0,  j=3))
-    # print(med.get_bootstrap_of(function='get_ce', 
-    #     function_args={'i':0, 'tau':0,   'j':3}, conf_lev=0.9))
-
-    # print (med.get_coeff(i=0, tau=-2, j=1))
-
-    # print (med.get_ce_max(i=0, j=2))
-    # print (med.get_ce(i=0, tau=0, j=3))
-    # print (med.get_mce(i=0, tau=0, k=[2], j=3))
-    # print (med.get_mce(i=0, tau=0, k=[1,2], j=3) - med.get_mce(i=0, tau=0, k=[1], j=3))
-    # print (med.get_conditional_mce(i=0, tau=0, k=[2], notk=[1], j=3))
-    # print (med.get_bootstrap_of('get_conditional_mce', {'i':0, 'tau':0, 'k':[2], 'notk':[1], 'j':3}))
-
-    # print(med.get_joint_ce(i=0, j=2))
-    # print(med.get_joint_mce(i=0, j=2, k=1))
-
-    # print(med.get_joint_ce_matrix(i=0, j=2))
-
-    # i=0; tau=4; j=2
-    # graph_data = med.get_mediation_graph_data(i=i, tau=tau, j=j)
-    # tp.plot_mediation_time_series_graph(
-    #     # var_names=var_names,
-    #     path_node_array=graph_data['path_node_array'],
-    #     tsg_path_val_matrix=graph_data['tsg_path_val_matrix']
-    #     )
-    # tp.plot_mediation_graph(
-    #                     # var_names=var_names,
-    #                     path_val_matrix=graph_data['path_val_matrix'], 
-    #                     path_node_array=graph_data['path_node_array'],
-    #                     ); 
-    # plt.show()
-
-    # print ("Average Causal Effect X=%.2f, Y=%.2f, Z=%.2f " % tuple(med.get_all_ace()))
-    # print ("Average Causal Susceptibility X=%.2f, Y=%.2f, Z=%.2f " % tuple(med.get_all_acs()))
-    # print ("Average Mediated Causal Effect X=%.2f, Y=%.2f, Z=%.2f " % tuple(med.get_all_amce()))
-    # med = Models(dataframe=dataframe, model=sklearn.linear_model.LinearRegression(), data_transform=None)
-    # # Fit the model
-    # med.get_fit(all_parents=true_parents, tau_max=3)
-
-    # print(med.get_val_matrix())
-
-    # for j, i, tau, coeff in toys._iter_coeffs(links):
-    #     print(i, j, tau, coeff, med.get_coeff(i=i, tau=tau, j=j))
-
-    # for causal_coeff in [med.get_ce(i=0, tau=-2, j=2),
-    #                      med.get_mce(i=0, tau=-2, j=2, k=1)]:
-    #     print(causal_coeff)
-
-
-    # pred = Prediction(dataframe=dataframe,
-    #         cond_ind_test=ParCorr(),   #CMIknn ParCorr
-    #         prediction_model = sklearn.linear_model.LinearRegression(),
-    # #         prediction_model = sklearn.gaussian_process.GaussianProcessRegressor(),
-    #         # prediction_model = sklearn.neighbors.KNeighborsRegressor(),
-    #     data_transform=sklearn.preprocessing.StandardScaler(),
-    #     train_indices= list(range(int(0.8*T))),
-    #     test_indices= list(range(int(0.8*T), T)),
-    #     verbosity=0
-    #     )
-
-    # # predictors = pred.get_predictors(
-    # #                        selected_targets=[2],
-    # #                        selected_links=None,
-    # #                        steps_ahead=1,
-    # #                        tau_max=1,
-    # #                        pc_alpha=0.2,
-    # #                        max_conds_dim=None,
-    # #                        max_combinations=1)
-    # predictors = {0: [], # [(0, -1)],
-    #              1: [(1, -1), (0, -1)],
-    #              2: [(2, -1), (1, 0)]}
-    # pred.fit(target_predictors=predictors,
-    #         selected_targets=None, tau_max=None, return_data=False)
-
-    # res = pred.predict(target=0,
-    #             new_data=None,
-    #             pred_params=None,
-    #             cut_off='max_lag_or_tau_max')
-
-    # print(data[:,2])
-    # print(res)
-
-

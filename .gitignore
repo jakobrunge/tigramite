@@ -5,5 +5,19 @@
 # Python byte code
 *.pyc
 
+# Test / coverage artifacts
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+
 # macOS Temp Files
 **/.DS_Store
+# Sphinx build output
+docs/_build/
+
+# setuptools editable-install metadata
+*.egg-info/
+
+# written by causal_discovery_overview.ipynb when executed
+tutorials/causal_discovery/test_graph.csv
