@@ -8,7 +8,7 @@ from __future__ import print_function
 from copy import deepcopy
 import numpy as np
 
-from tigramite.pcmci_base import PCMCIbase
+from tigramite.pcmci_base import PCMCIbase, memoize_ci_tests
 from tigramite.pcalg_engine import PCalgEngine
 from tigramite._too_few_samples import reports_untestable
 from tigramite.results import discovery_run
@@ -88,6 +88,7 @@ class PCMCIplus(PCMCIbase, PCalgEngine):
 
     @discovery_run()
     @reports_untestable()
+    @memoize_ci_tests
     def run_pcmciplus(self,
                       selected_links=None,
                       link_assumptions=None,

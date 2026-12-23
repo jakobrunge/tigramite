@@ -11,6 +11,7 @@ import pytest
 
 from tigramite.pcmci import PCMCI
 from tigramite.pcmciplus import PCMCIplus
+from tigramite.lpcmci import LPCMCI
 from tigramite.independence_tests.parcorr import ParCorr
 from tigramite.independence_tests.oracle_conditional_independence import OracleCI
 import tigramite.data_processing as pp
@@ -792,3 +793,41 @@ def test_order_independence_pcmciplus(a_pcmciplus_order_independence,
         # np.allclose(results['graph'], back_converted_result)
         np.testing.assert_equal(results['graph'], back_converted_result)
 
+
+# MEMOIZED CI TESTS ############################################################
+class _NoMemo(dict):
+    """Memo that stores nothing (a memo that is already set is kept)."""
+    def __setitem__(self, key, value):
+        pass
+
+
+# The short series repeat untestable tests, which TG103 counts every time
+@pytest.mark.parametrize("algorithm, method, T", [
+    (PCMCIplus, "run_pcmciplus", 300), (PCMCIplus, "run_pcmciplus", 9),
+    (LPCMCI, "run_lpcmci", 300), (LPCMCI, "run_lpcmci", 6)])
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_memoized_ci_tests(algorithm, method, T):
+    """Repeated CI tests answered from the run_test memo give the same results."""
+    links = {0: [((0, -1), 0.5, lin_f)],
+             1: [((1, -1), 0.5, lin_f), ((0, 0), 0.6, lin_f)],
+             2: [((2, -1), 0.5, lin_f), ((1, 0), 0.5, lin_f), ((3, 0), 0.5, lin_f)],
+             3: [((3, -1), 0.5, lin_f)],
+             4: [((4, -1), 0.4, lin_f), ((2, -1), 0.4, lin_f), ((0, 0), 0.3, lin_f)]}
+    data, _ = toys.structural_causal_process(links=links, T=T, seed=0)
+    results, n_arrays = [], []
+    for memo in (None, _NoMemo()):
+        discovery = algorithm(dataframe=pp.DataFrame(data), cond_ind_test=ParCorr())
+        test = discovery.cond_ind_test
+        test._run_test_memo = memo
+        get_array, calls = test._get_array, []
+        test._get_array = lambda **kw: calls.append(1) or get_array(**kw)
+        results.append(getattr(discovery, method)(tau_max=1, pc_alpha=0.4))
+        n_arrays.append(len(calls))
+        assert test._run_test_memo is memo
+    for key in ('graph', 'val_matrix', 'p_matrix'):
+        np.testing.assert_array_equal(results[0][key], results[1][key])
+    assert results[0]['untestable_links'] == results[1]['untestable_links']
+    assert ([str(w) for w in results[0].warnings]
+            == [str(w) for w in results[1].warnings])
+    assert n_arrays[0] < n_arrays[1]
+    assert bool(results[0]['untestable_links']) == (T < 300)

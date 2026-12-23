@@ -5,6 +5,7 @@
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
+import functools
 import inspect
 import itertools
 import warnings
@@ -17,6 +18,28 @@ from tigramite.independence_tests.independence_tests_base import (
 from tigramite._too_few_samples import reports_untestable, TooFewSamplesWarning
 from tigramite.results import discovery_run, DEFAULT_PC_ALPHA_GRID
 from tigramite.warning_codes import _warn, nested_run
+
+def memoize_ci_tests(method):
+    """Decorator for causal discovery methods that repeat identical CI tests.
+
+    During one call of ``method``, ``cond_ind_test.run_test`` answers repeated
+    calls with identical arguments from a memo instead of constructing the
+    data array again (the existing ``cached_ci_results`` lookup needs that
+    array to hash it). The results are the same as without the memo. The memo
+    is discarded when ``method`` returns, so changes to the dataframe between
+    calls (e.g., RPCMCI updating the mask) are seen.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        test = self.cond_ind_test
+        if getattr(test, '_run_test_memo', None) is not None:
+            return method(self, *args, **kwargs)
+        test._run_test_memo = {}
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            test._run_test_memo = None
+    return wrapper
 
 class PCMCIbase():
     r"""PCMCI base class.

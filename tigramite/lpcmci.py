@@ -8,7 +8,7 @@ import numpy as np
 from copy import deepcopy
 from itertools import product, combinations
 
-from .pcmci_base import PCMCIbase
+from .pcmci_base import PCMCIbase, memoize_ci_tests
 from ._pag_common import _PAGHelpers
 from tigramite._too_few_samples import reports_untestable
 from tigramite.results import discovery_run
@@ -59,6 +59,7 @@ class LPCMCI(_PAGHelpers, PCMCIbase):
 
     @discovery_run()
     @reports_untestable()
+    @memoize_ci_tests
     def run_lpcmci(self,
                     link_assumptions = None,
                     tau_min = 0,
