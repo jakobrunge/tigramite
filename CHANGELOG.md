@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- GUI in the browser: a plot, a run, a suggestion or an effect estimation
+  blocks the page while it is computed, and no message showed this. On slow
+  devices, e.g. phones, the GUI seemed not to react. A message now appears
+  before the computation starts. The time series are shown before the density
+  plots, which take most of the time.
+
 ## 6.0.0.0 (2026-12)
 
 Major release. Several defaults and internal behaviours change; results

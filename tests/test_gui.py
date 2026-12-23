@@ -750,13 +750,13 @@ def test_app_data_plots(app):
     app.toggle(key='data.plot').set_value(True).run()
     assert not app.exception and not app.error
     cached = app.session_state['tigramite']['data.plots']
-    assert cached[1] and cached[2]                  # series and densities
+    assert cached['series'] and cached['density']
     # Reused on the next run; renewed for other data.
     app.run()
     assert app.session_state['tigramite']['data.plots'] is cached
     app.selectbox(key='data.example').set_value('context').run()
     assert not app.exception
-    assert app.session_state['tigramite']['data.plots'][0] != cached[0]
+    assert app.session_state['tigramite']['data.plots']['key'] != cached['key']
 
 
 def test_directed_and_bidirected_link():
@@ -1332,3 +1332,58 @@ def test_app_suggestion_and_plot_range_follow_the_data(app):
     # the plot range is the range of the new data
     second = [n.value for n in app.number_input if n.label == 'x from']
     assert first and second and first != second
+
+
+@pytest.fixture
+def browser_app(monkeypatch):
+    """The app as in the browser: no processes, one thread."""
+    testing = pytest.importorskip('streamlit.testing.v1')
+    from tigramite.gui import jobs
+    monkeypatch.setattr(jobs, 'IN_BROWSER', True)
+    at = testing.AppTest.from_file(APP, default_timeout=300)
+    at.run()
+    assert not at.exception
+    return at
+
+
+def test_browser_shows_that_a_run_starts(browser_app):
+    """In the browser a computation blocks the page and its messages, so
+    nothing showed that a run or a plot was in progress."""
+    app = browser_app
+    app.button(key='run').click().run()
+    assert not app.exception
+    assert any(i.value.startswith('Running PCMCI+') for i in app.info)
+    assert not app.success and not any(b.label == 'Stop' for b in app.button)
+    app.run()
+    assert not app.exception and not app.error
+    assert [s.value for s in app.success] == ['Done. See the tab Results.']
+
+
+def test_browser_shows_that_data_are_plotted(browser_app):
+    pytest.importorskip('seaborn')
+    app = browser_app
+    state = app.session_state['tigramite']
+    app.toggle(key='data.plot').set_value(True).run()
+    assert any(i.value.startswith('Plotting the data') for i in app.info)
+    assert 'series' not in state['data.plots']
+    # the time series are shown while the densities are computed
+    app.run()
+    assert any(i.value.startswith('Plotting the densities') for i in app.info)
+    plots = app.session_state['tigramite']['data.plots']
+    assert 'series' in plots and 'density' not in plots
+    app.run()
+    assert not app.exception
+    assert not any(i.value.startswith('Plotting') for i in app.info)
+    assert 'density' in app.session_state['tigramite']['data.plots']
+
+
+def test_browser_shows_that_a_suggestion_is_computed(browser_app):
+    app = browser_app
+    app.button(key='suggest.run').click().run()
+    assert any(i.value.startswith('Probing lags') for i in app.info)
+    assert 'suggestion' not in app.session_state['tigramite']
+    app.run()
+    assert not app.exception and not app.error
+    assert 'suggestion' in app.session_state['tigramite']
+    assert not any(i.value.startswith('Probing lags') for i in app.info)
+

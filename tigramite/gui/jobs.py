@@ -16,12 +16,16 @@ import time
 import weakref
 
 
+# In the browser (Pyodide) there are no processes and only one thread
+IN_BROWSER = sys.platform == 'emscripten'
+
+
 def synchronous():
     """Whether jobs run in this process: for tests of the app
     (TIGRAMITE_GUI_SYNC), and in the browser (Pyodide has no processes, so
     there a run cannot be stopped)."""
     return bool(os.environ.get('TIGRAMITE_GUI_SYNC')
-                or sys.platform == 'emscripten')
+                or IN_BROWSER)
 
 
 def _call(name, args):
@@ -132,6 +136,13 @@ class Job:
         self.started = time.time()
         self.result = None
         self.process = None
+        self._deferred = None
+        if IN_BROWSER:
+            # The computation blocks the page, also its messages. So it
+            # starts only when the page asks for the result again (poll),
+            # after it has shown that the job runs.
+            self._deferred = [False, name, args]
+            return
         if synchronous():
             self.result = _call(name, args)
             return
@@ -155,6 +166,11 @@ class Job:
         weakref.finalize(self, _terminate, self.process).atexit = False
 
     @property
+    def can_stop(self):
+        """Whether the running job can be stopped."""
+        return self._deferred is None
+
+    @property
     def seconds(self):
         """Seconds since the start."""
         return time.time() - self.started
@@ -163,6 +179,13 @@ class Job:
         """None while the job runs, then ('ok', result) or ('error',
         message)."""
         if self.result is not None:
+            return self.result
+        if self._deferred is not None:
+            announced, name, args = self._deferred
+            if not announced:
+                self._deferred[0] = True
+                return None
+            self.result = _call(name, args)
             return self.result
         try:
             if self._receive.poll():

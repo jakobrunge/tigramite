@@ -11,12 +11,11 @@ same app runs in the browser with stlite (see ``tigramite/gui/browser``).
 import ast
 import io
 import math
-import sys
 import zlib
 
 import numpy as np
 
-IN_BROWSER = sys.platform == 'emscripten'
+from tigramite.gui.jobs import IN_BROWSER
 
 
 def _tag(*parts):
@@ -402,45 +401,59 @@ def data_plots(st, state, datasets, var_names, data_cfg, mask, data):
     key = _tag(state.get('data_id'), var_names, missing_flag,
                data_cfg.get('discrete'), shown, non_timeseries,
                None if first_mask is None else int(first_mask.sum()))
+    def frame():
+        return pp.DataFrame(np.where(np.isnan(first), 999999., first),
+                            var_names=var_names, missing_flag=999999.,
+                            mask=first_mask)
+
+    def series_png():
+        fig, _ = tp.plot_timeseries(
+            frame(), figsize=(8, 1.2 * N + 1),
+            time_label='sample (no time order)' if non_timeseries
+            else 'time step',
+            grey_masked_samples='fill' if first_mask is not None else False)
+        png = figure_png(fig)
+        plt.close(fig)
+        return png
+
+    def density_png():
+        categorical = [k in (data_cfg.get('discrete') or [])
+                       for k in range(N)]
+        # seaborn changes the global style; keep it local. A file name (here
+        # a buffer) makes it save instead of show.
+        buffer = io.BytesIO()
+        with matplotlib.rc_context():
+            matrix = tp.plot_densityplots(
+                frame(), name=buffer,
+                setup_args={'figsize': (1.6 * N + 1, 1.6 * N + 1)},
+                add_densityplot_args={'categorical': categorical})
+            plt.close(matrix.fig)
+        return buffer.getvalue()
+
     cached = state.get('data.plots')
-    if not cached or cached[0] != key:
-        frame = pp.DataFrame(np.where(np.isnan(first), 999999., first),
-                             var_names=var_names, missing_flag=999999.,
-                             mask=first_mask)
+    if not cached or cached['key'] != key:
+        cached = state['data.plots'] = {'key': key}
+    # The time series first: they are quick, the densities take much longer
+    if 'series' not in cached:
+        if not _may_start(st, state, key + '.series', 'Plotting the data'):
+            return
         with st.spinner('Plotting the data ...'):
-            fig, _ = tp.plot_timeseries(
-                frame, figsize=(8, 1.2 * N + 1),
-                time_label='sample (no time order)' if non_timeseries
-                else 'time step',
-                grey_masked_samples='fill' if first_mask is not None
-                else False)
-            series_png = figure_png(fig)
-            plt.close(fig)
-            density_png = None
-            if N <= 8:
-                categorical = [k in (data_cfg.get('discrete') or [])
-                               for k in range(N)]
-                # seaborn changes the global style; keep it local. A file
-                # name (here a buffer) makes it save instead of show.
-                buffer = io.BytesIO()
-                with matplotlib.rc_context():
-                    matrix = tp.plot_densityplots(
-                        frame, name=buffer,
-                        setup_args={'figsize': (1.6 * N + 1, 1.6 * N + 1)},
-                        add_densityplot_args={'categorical': categorical})
-                    plt.close(matrix.fig)
-                density_png = buffer.getvalue()
-        cached = (key, series_png, density_png)
-        state['data.plots'] = cached
-    _, series_png, density_png = cached
+            cached['series'] = series_png()
     cols = st.columns([3, 2])
-    cols[0].image(series_png, caption='Samples' if non_timeseries
+    cols[0].image(cached['series'], caption='Samples' if non_timeseries
                   else 'Time series')
-    if density_png is not None:
-        cols[1].image(density_png, caption='Densities (pairs; marginals on '
-                                           'the diagonal)')
-    else:
+    if N > 8:
         cols[1].caption('Density plots are shown for up to 8 variables.')
+        return
+    with cols[1]:
+        if 'density' not in cached:
+            if not _may_start(st, state, key + '.density',
+                              'Plotting the densities'):
+                return
+            with st.spinner('Plotting the densities ...'):
+                cached['density'] = density_png()
+        st.image(cached['density'], caption='Densities (pairs; marginals on '
+                                            'the diagonal)')
 
 
 def suggestion_box(st, state):
@@ -453,6 +466,11 @@ def suggestion_box(st, state):
     suggestion_id = _tag(state.get('data_id'), cfg.get('var_names'),
                          cfg.get('missing_flag'))
     if st.button('Suggest', key='suggest.run'):
+        state['suggest.pending'] = suggestion_id
+    # (pending while the browser version shows that it starts)
+    if state.get('suggest.pending') == suggestion_id and _may_start(
+            st, state, 'suggest', 'Probing lags and tests'):
+        state.pop('suggest.pending')
         try:
             frame = _dataframe(state)
             with st.spinner('Probing lags and tests ...'):
@@ -740,13 +758,48 @@ def method_tab(st, state):
 
 
 def _start_job(st, text, name, args):
-    """A job (jobs.Job). Where jobs run in this process (in the browser),
-    the run happens here and `text` is shown meanwhile."""
+    """A job (jobs.Job). Where jobs run in this process (tests of the app),
+    the run happens here and `text` is shown meanwhile. In the browser it
+    starts when _follow_job has shown that it runs."""
     from tigramite.gui import jobs
-    if jobs.synchronous():
+    if jobs.synchronous() and not IN_BROWSER:
         with st.spinner(text):
             return jobs.Job(name, args)
     return jobs.Job(name, args, session=_session_id())
+
+
+# Shown in the browser version before a long computation
+_WAIT = ('The page does not react until this is done; on a phone this can '
+         'take a while.')
+
+
+def _may_start(st, state, key, text):
+    """Whether the long computation `key` may start in this run of the page.
+
+    In the browser a computation blocks the page, also the messages that
+    were sent just before it, so a spinner would never appear. There the
+    first call shows `text` and returns False; the page then reruns by
+    itself, and the second call returns True. `text` stays visible until
+    the computation is done. Locally the computation can start at once.
+    """
+    if not IN_BROWSER:
+        return True
+    announced = state.setdefault('announced', set())
+    if key in announced:
+        announced.discard(key)
+        return True
+    announced.add(key)
+    st.info('%s ... %s' % (text, _WAIT))
+    calls = []
+
+    def start():
+        # called in this run, and again by the page when it has shown `text`
+        if calls:
+            st.rerun()
+        calls.append(1)
+
+    st.fragment(start, run_every=0.5)()
+    return False
 
 
 def _session_id():
@@ -804,7 +857,9 @@ def _follow_job(st, state, job_key, text, on_result):
         if job is None:
             return
         result = job.poll()
-        if result is None:
+        if result is None and not job.can_stop:
+            st.info('%s ... %s' % (text, _WAIT))
+        elif result is None:
             cols = st.columns([4, 1])
             cols[0].info('%s ... %d s' % (text, job.seconds))
             if cols[1].button('Stop', key=job_key + '.stop'):
