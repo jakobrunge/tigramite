@@ -8,7 +8,7 @@ import numpy as np
 import warnings
 
 from scipy.stats import chi2, f as f_dist, normaltest
-from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.linear_model import LogisticRegression
 from sklearn import metrics
 from sklearn.dummy import DummyClassifier
 
@@ -57,6 +57,19 @@ def _one_hot_encode(X, var_type):
         else:
             raise ValueError("data_type only allows entries in {0, 1}")
     return X_new
+
+
+def _linear_predictions(X, y):
+    """Predictions of the least-squares regression of y on X with intercept.
+
+    The one-hot columns of a categorical variable and the intercept are
+    linearly dependent, so the design matrix is rank deficient. lstsq with
+    rcond=None sets the zero singular values aside. The linear regression
+    of older scikit-learn versions did not do this reliably and could
+    return a wrong fit.
+    """
+    design = np.hstack((np.ones((X.shape[0], 1)), X))
+    return design @ np.linalg.lstsq(design, y, rcond=None)[0]
 
 
 def _design_rank(X):
@@ -223,11 +236,8 @@ class RegressionCI(CondIndTest):
             y = np.ravel(y)
             if y.std() == 0.: 
                 warnings.warn("Constant array detected, CI test ill-defined!")
-            # do linear regression
-            model = LinearRegression()
-            model.fit(X, y)
-            # predictions based on fitted model
-            preds = model.predict(X)
+            # predictions of the linear regression
+            preds = _linear_predictions(X, y)
             # residual sum of squares
             rss = np.sum(np.power((preds - y), 2))
             # deviance (only the term with the rss-term is important, the rest cancels out later anyway)
@@ -435,7 +445,7 @@ class RegressionCI(CondIndTest):
 
         if y_type == 0:
             if z.shape[1] > 0:
-                preds = LinearRegression().fit(z, y).predict(z)
+                preds = _linear_predictions(z, y)
             else:
                 preds = np.full(T, y.mean())
             rss = max(np.sum((y - preds)**2), np.finfo(float).tiny)

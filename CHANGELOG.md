@@ -998,6 +998,14 @@ reviewed and tested by the maintainers, who are responsible for them.
   `run_test` does.
 - `ParCorr` returns nan for data with infinite values (warning TG102) with
   all supported SciPy versions; with older ones an error was raised.
+- `RegressionCI` with a categorical variable among the regressors of a
+  linear regression (e.g. X continuous and Y categorical): the design matrix
+  with all one-hot columns and the intercept is rank deficient, and with
+  older scikit-learn versions (e.g. 1.2) the linear regression could return
+  a wrong fit for it. The test statistic was then too small and results
+  could differ between runs. The fit now uses `numpy.linalg.lstsq`, which
+  handles the rank deficiency. Results with current scikit-learn versions
+  are unchanged.
 - `_run_pc1_phase_single` (before `_run_pc_stable_single`) raised a
   `TypeError` with its default `link_assumptions_j=None` (issue #485). It
   now tests all lagged links from `tau_min` to `tau_max`.

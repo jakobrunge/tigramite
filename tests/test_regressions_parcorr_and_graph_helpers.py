@@ -497,3 +497,40 @@ def test_run_test_raw_treats_constant_variables_like_run_test(test_name):
     # A constant condition is left out.
     if test_name == 'ParCorr':
         assert test.run_test_raw(y, z, x) == test.run_test_raw(y, z)
+
+
+def test_regressionci_with_categorical_regressor_is_least_squares_fit():
+    """With a categorical variable among the regressors the design matrix
+    (all one-hot columns plus the intercept) is rank deficient. The linear
+    regression of scikit-learn 1.2 returned a wrong fit for it, so the
+    statistic was too small. It must equal the statistic of the full-rank
+    design with one one-hot column dropped."""
+    from tigramite.independence_tests.regressionCI import RegressionCI
+    rng = np.random.default_rng(0)
+    T = 2000
+    x, w, c = np.zeros(T), np.zeros(T), np.zeros(T)
+    for t in range(1, T):
+        x[t] = 0.7 * x[t - 1] + rng.normal()
+        w[t] = 0.7 * w[t - 1] + rng.normal()
+        drive = x[t - 1] + w[t - 1]
+        if c[t - 1] == 0:
+            c[t] = float(rng.random() < (0.15 if drive > 1.5 else 0.005))
+        else:
+            c[t] = float(rng.random() > (0.15 if drive < -1.5 else 0.005))
+    x_lagged, context = x[103:-1], c[104:]
+    n = len(context)
+    array = np.vstack((x_lagged, context))
+    data_type = np.zeros(array.shape, dtype=int)
+    data_type[1] = 1
+    val = RegressionCI().get_dependence_measure(
+        array, np.array([0, 1]), data_type=data_type)
+
+    def rss(design):
+        coef = np.linalg.lstsq(design, x_lagged, rcond=None)[0]
+        return np.sum((x_lagged - design @ coef) ** 2)
+
+    ones = np.ones((n, 1))
+    expected = n * np.log(rss(ones) / rss(np.hstack((ones, context[:, None]))))
+    assert expected > 1.
+    np.testing.assert_allclose(val, expected, rtol=1e-8)
+
