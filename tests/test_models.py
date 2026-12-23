@@ -1,5 +1,5 @@
 """
-Tests for pcmci.py, including tests for run_pc_stable, run_mci, and run_pcmci.
+Tests for pcmci.py, including tests for run_pc1_phase, run_mci, and run_pcmci.
 """
 from __future__ import print_function
 import numpy as np
@@ -73,7 +73,7 @@ def test_predictions(data_frame_a):
     tau_max = 3
     steps_ahead = 1
     target = 2
-    # Get the predictors from pc_stable
+    # Get the predictors from pc1_phase
     all_predictors = pred.get_predictors(selected_targets=[target],
                                          selected_links=None,
                                          steps_ahead=steps_ahead,
@@ -89,3 +89,40 @@ def test_predictions(data_frame_a):
     # Predict the values
     _ = pred.predict(target)
     # TODO test the values make sense
+
+
+@pytest.mark.parametrize("missing_fraction", [0.0, 0.3, 0.8])
+def test_residuals_cov_mean_aligned_with_time_steps(missing_fraction):
+    """get_residuals_cov_mean subtracted the predictions at the used time
+    steps taken from a set, whose order is not the time order when few time
+    steps remain (here 80% missing values), so that residuals were wrong."""
+    from tigramite.models import Models
+    rng = np.random.default_rng(1)
+    T = 2000
+    data = np.zeros((T, 2))
+    noise = rng.standard_normal((T, 2))
+    for t in range(1, T):
+        data[t, 0] = 0.5 * data[t - 1, 0] + noise[t, 0]
+        data[t, 1] = (0.6 * data[t - 1, 0] + 0.3 * data[t - 1, 1]
+                      + noise[t, 1])
+    parents = {0: [(0, -1)], 1: [(0, -1), (1, -1)]}
+    data_missing = data.copy()
+    data_missing[rng.random(T) < missing_fraction, 1] = 999.
+    dataframe = pp.DataFrame(data_missing, missing_flag=999.)
+    model = Models(dataframe=dataframe,
+                   model=sklearn.linear_model.LinearRegression(),
+                   data_transform=None)
+    model.fit_full_model(all_parents=parents, tau_max=1, return_data=True)
+    cov, mean = model.get_residuals_cov_mean()
+
+    # Residuals computed directly at the time steps used for both variables
+    used = [np.asarray(model.fit_results[j]['used_indices'][0])
+            for j in (0, 1)]
+    overlap = np.intersect1d(used[0], used[1])
+    residuals = np.column_stack([
+        data[overlap, j] - model.fit_results[j]['model'].predict(
+            np.column_stack([data[overlap + lag, i]
+                             for (i, lag) in parents[j]]))
+        for j in (0, 1)])
+    np.testing.assert_allclose(cov, np.cov(residuals, rowvar=0))
+    np.testing.assert_allclose(mean, residuals.mean(axis=0), atol=1e-12)

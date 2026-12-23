@@ -1,6 +1,6 @@
 """Tigramite causal discovery for time series."""
 
-# Authors: Martin Rabel, Jakob Runge <jakob@jakob-runge.com>
+# Authors: Martin Rabel, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -588,7 +588,7 @@ def test_environments(env, med_vars):
     assert np.shape(env.GetNoise()[med_vars.A.Noise()]) == (env.N,)
     with pytest.raises(Exception) as e:
         env.Reset()
-    assert str(e.value) == ("Cannot reset a fixed-seed environment, use seed=None or factory/lambda instead for"
+    assert str(e.value) == ("Cannot reset a fixed-seed environment, use seed=None or factory/lambda instead for "
                             "ensemble-creation.")
 
 
@@ -900,3 +900,28 @@ def test_tutorial_example_custom_fit():
 
     # print results
     print( f"Estimate of the NDE is:\n{nde_est} with missing values,\nground-truth is {direct_eff}." )
+
+def test_no_valid_adjustment_set_reported_without_fallback(monkeypatch):
+    """X -> M -> Y and X <-> Y: no valid adjustment set exists. If the
+    optimal set does not exist, no valid set exists (Runge, NeurIPS 2021,
+    Theorem 2), so Adjust(X, Y) is not tried."""
+    from tigramite.causal_effects import CausalEffects
+    graph = np.full((3, 3, 1), '', dtype='<U3')
+    graph[0, 1, 0], graph[1, 0, 0] = '-->', '<--'
+    graph[1, 2, 0], graph[2, 1, 0] = '-->', '<--'
+    graph[0, 2, 0], graph[2, 0, 0] = '<->', '<->'
+
+    def no_adjust(self, *args, **kwargs):
+        raise AssertionError("Adjust(X, Y) must not be tried")
+    monkeypatch.setattr(CausalEffects, "_get_adjust_set", no_adjust)
+
+    data = np.random.default_rng(0).standard_normal((200, 3))
+    dataframe = pp.DataFrame(data)
+    checked = mediation.NaturalEffects_GraphMediation(
+        graph, 'stationary_admg', 1, mediation.FitSetup(), dataframe,
+        (0, 0), (2, 0), only_check_validity=True)
+    assert checked.valid is False
+    with pytest.raises(Exception, match="not identifiable"):
+        mediation.NaturalEffects_GraphMediation(
+            graph, 'stationary_admg', 1, mediation.FitSetup(), dataframe,
+            (0, 0), (2, 0))

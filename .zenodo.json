@@ -1,0 +1,32 @@
+{
+  "upload_type": "software",
+  "description": "Tigramite is a Python package for causal inference and causal discovery in time series data. It provides constraint-based causal discovery methods (PCMCI, PCMCI+, LPCMCI, J-PCMCI+ and others) with a range of linear and nonlinear conditional independence tests, causal effect estimation from given graphs (adjustment, mediation, Wright's path method), and plotting tools for time series graphs.",
+  "creators": [
+    {
+      "name": "Runge, Jakob",
+      "affiliation": "University of Potsdam",
+      "orcid": "0000-0002-0629-1772"
+    }
+  ],
+  "license": "gpl-3.0-or-later",
+  "keywords": [
+    "causal inference",
+    "causal discovery",
+    "time series",
+    "PCMCI",
+    "conditional independence testing",
+    "causal effect estimation"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.1126/sciadv.aau4996",
+      "relation": "isSupplementTo",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "arXiv:2003.03685v3",
+      "relation": "isSupplementTo",
+      "scheme": "arxiv"
+    }
+  ]
+}

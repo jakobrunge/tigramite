@@ -1,5 +1,5 @@
 """
-Tests for pcmci.py, including tests for run_pc_stable, run_mci, and run_pcmci.
+Tests for pcmci.py, including tests for run_pc1_phase, run_mci, and run_pcmci.
 """
 from __future__ import print_function
 from collections import Counter, defaultdict
@@ -10,6 +10,7 @@ from numpy.testing import assert_equal
 import pytest
 
 from tigramite.pcmci import PCMCI
+from tigramite.pcmciplus import PCMCIplus
 from tigramite.independence_tests.parcorr import ParCorr
 from tigramite.independence_tests.oracle_conditional_independence import OracleCI
 import tigramite.data_processing as pp
@@ -211,7 +212,7 @@ def a_pcmci(a_sample, a_test, a_common_params, request):
 
 # PC_STABLE TESTING ############################################################
 @pytest.fixture(params=[
-    # Keep parameters for the pc_stable algorithm here
+    # Keep parameters for the pc1_phase algorithm here
     # pc_alpha,  max_conds_dim,  max_comb, save_iterations
      (None,      None,           3,        False),
      (0.05,      None,           1,        False),
@@ -219,18 +220,18 @@ def a_pcmci(a_sample, a_test, a_common_params, request):
      # (0.05,      None,           1,        True),
      # (0.05,      3,              1,        False)
     ])
-def a_pc_stable_params(request):
-    # Return the parameters for the pc_stable test
+def a_pc1_phase_params(request):
+    # Return the parameters for the pc1_phase test
     return request.param
 
 @pytest.fixture()
-def a_run_pc_stable(a_pcmci, a_pc_stable_params):
+def a_run_pc1_phase(a_pcmci, a_pc1_phase_params):
     # Unpack the pcmci, true parents, and common parameters
     pcmci, true_parents, tau_min, tau_max, select_links = a_pcmci
-    # Unpack the pc_stable parameters
-    pc_alpha, max_conds_dim, max_combinations, save_iter = a_pc_stable_params
+    # Unpack the pc1_phase parameters
+    pc_alpha, max_conds_dim, max_combinations, save_iter = a_pc1_phase_params
     # Run PC stable
-    pcmci.run_pc_stable(link_assumptions=None,
+    pcmci.run_pc1_phase(link_assumptions=None,
                         tau_min=tau_min,
                         tau_max=tau_max,
                         save_iterations=save_iter,
@@ -240,12 +241,12 @@ def a_run_pc_stable(a_pcmci, a_pc_stable_params):
     # Return the calculated and expected results
     return pcmci.all_parents, true_parents
 
-def test_pc_stable(a_run_pc_stable):
+def test_pc1_phase(a_run_pc1_phase):
     """
-    Test the pc_stable algorithm and check it calculates the correct parents.
+    Test the pc1_phase algorithm and check it calculates the correct parents.
     """
     # Unpack the calculated and true parents
-    parents, true_parents = a_run_pc_stable
+    parents, true_parents = a_run_pc1_phase
     # Ensure they are the same
     assert_graphs_equal(parents, true_parents)
 
@@ -286,11 +287,11 @@ def test_mci(a_run_mci):
 
 # PCMCI TESTING ################################################################
 @pytest.fixture()
-def a_run_pcmci(a_pcmci, a_pc_stable_params, a_mci_params):
+def a_run_pcmci(a_pcmci, a_pc1_phase_params, a_mci_params):
     # Unpack the pcmci and the true parents, and common parameters
     pcmci, true_parents, tau_min, tau_max, select_links = a_pcmci
-    # Unpack the pc_stable parameters
-    pc_alpha, max_conds_dim, max_combinations, save_iter = a_pc_stable_params
+    # Unpack the pc1_phase parameters
+    pc_alpha, max_conds_dim, max_combinations, save_iter = a_pc1_phase_params
     # Unpack the MCI parameters
     alpha_level, max_conds_px, max_conds_py = a_mci_params
     # Run the PCMCI algorithm with the given parameters
@@ -604,7 +605,7 @@ def a_run_pcmciplus(a_pcmciplus, a_pcmciplus_params):
         cond_ind_test = ParCorr()
 
     # Run the PCMCI algorithm with the given parameters
-    pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=2)
+    pcmci = PCMCIplus(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=2)
     results = pcmci.run_pcmciplus(
                       link_assumptions=None,
                       tau_min=tau_min,
@@ -690,6 +691,15 @@ def a_pcmciplus_order_independence(request):
     (None, 'conservative', True, False, 'par_corr'),
     (None, 'majority', True, True, 'par_corr'),
     (None, 'conservative', True, True, 'par_corr'),
+    # conflict_resolution='automatic' must be equally order independent
+    (0.2, 'majority', 'automatic', False, 'par_corr'),
+    (0.2, 'conservative', 'automatic', False, 'par_corr'),
+    (0.2, 'majority', 'automatic', True, 'par_corr'),
+    (0.2, 'conservative', 'automatic', True, 'par_corr'),
+    (None, 'majority', 'automatic', False, 'par_corr'),
+    (None, 'conservative', 'automatic', False, 'par_corr'),
+    (None, 'majority', 'automatic', True, 'par_corr'),
+    (None, 'conservative', 'automatic', True, 'par_corr'),
     ])
 def a_pcmciplus_params_order_independence(request):
     # Return the parameters for the mci test
@@ -718,7 +728,7 @@ def test_order_independence_pcmciplus(a_pcmciplus_order_independence,
         cond_ind_test = ParCorr()
 
     # Run the PCMCI algorithm with the given parameters
-    pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=1)
+    pcmci = PCMCIplus(dataframe=dataframe, cond_ind_test=cond_ind_test, verbosity=1)
     print("************************")
     print("\nTrue Graph")
     for lag in range(tau_max):
@@ -752,7 +762,7 @@ def test_order_independence_pcmciplus(a_pcmciplus_order_independence,
         print(perm)
         data_new = np.copy(data[:,perm])
         dataframe = pp.DataFrame(data_new, var_names=list(perm))
-        pcmci = PCMCI(dataframe=dataframe, cond_ind_test=cond_ind_test,
+        pcmci = PCMCIplus(dataframe=dataframe, cond_ind_test=cond_ind_test,
                       verbosity=1)
         results = pcmci.run_pcmciplus(
                       link_assumptions=None,

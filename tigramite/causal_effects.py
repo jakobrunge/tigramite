@@ -1,17 +1,15 @@
 """Tigramite causal inference for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
+import warnings
 import numpy as np
-import math
 import itertools
 from copy import deepcopy
-from collections import defaultdict
-from tigramite.models import Models
+from tigramite.models import Models, _node_components, _check_component_overlaps
 from tigramite.graphs import Graphs
-import struct
 
 class CausalEffects(Graphs):
     r"""Causal effect estimation.
@@ -46,7 +44,11 @@ class CausalEffects(Graphs):
     X : list of tuples
         List of tuples [(i, -tau), ...] containing cause variables.
     Y : list of tuples
-        List of tuples [(j, 0), ...] containing effect variables.
+        List of tuples [(j, 0), ...] containing effect variables. Nodes that
+        are not descendants of X are removed from Y with a warning (X has no
+        causal effect on them, and with such nodes in Y the optimal
+        adjustment set can be invalid for the other nodes of Y), unless no
+        node of Y is a descendant of X.
     S : list of tuples
         List of tuples [(i, -tau), ...] containing conditioned variables.  
     graph_type : str
@@ -58,6 +60,28 @@ class CausalEffects(Graphs):
         Whether to check whether S overlaps with M.
     verbosity : int, optional (default: 0)
         Level of verbosity.
+    tau_max : int, optional (default: None)
+        Time window used for stationary graph types ('stationary_dag',
+        'stationary_admg', 'stationary_mag'): the stationary graph is
+        projected exactly to a finite tsg graph on [t-tau_max, t]. If None,
+        the heuristic default max-lag(X, Y, S) + lag-dimension of the
+        stationary graph is used, which is not provably sufficient in
+        general; pass a larger value if no valid adjustment set is found.
+        Ignored for non-stationary graph types.
+
+    Notes
+    -----
+    For 'stationary_admg' and 'stationary_mag', the bidirected edges of the
+    stationary graph are the complete specification of latent confounding:
+    each instance of a bidirected edge stands for its own latent, independent
+    across time. A persistent (autocorrelated) latent confounds the series at
+    every lag, which no finite set of bidirected edges expresses. Model such
+    a latent as a variable of a 'stationary_dag', including its
+    autodependency, and list its cells (i, -tau), 0 <= tau <= tau_max, in
+    hidden_variables; cells before the window are marginalised
+    automatically. Likewise, using a graph estimated on a finite window (for
+    example by LPCMCI up to tau_max) as a 'stationary_admg' or
+    'stationary_mag' asserts that no confounding acts beyond that window.
     """
 
     def __init__(self,
@@ -68,7 +92,8 @@ class CausalEffects(Graphs):
                  S=None,
                  hidden_variables=None,
                  check_SM_overlap=True,
-                 verbosity=0):
+                 verbosity=0,
+                 tau_max=None):
         
         self.verbosity = verbosity
         self.N = graph.shape[0]
@@ -84,7 +109,6 @@ class CausalEffects(Graphs):
         self.Y = set(Y)
         self.S = set(S)    
 
-        # TODO?: check that masking aligns with hidden samples in variables
         if hidden_variables is None:
             hidden_variables = []
 
@@ -97,10 +121,10 @@ class CausalEffects(Graphs):
                             'tsg_admg',
                             'stationary_dag',
                             'stationary_admg',
+                            'mag',
+                            'tsg_mag',
+                            'stationary_mag',
 
-                            # 'mag',
-                            # 'tsg_mag',
-                            # 'stationary_mag',
                             # 'pag',
                             # 'tsg_pag',
                             # 'stationary_pag',
@@ -109,15 +133,15 @@ class CausalEffects(Graphs):
             raise ValueError("Only graph types %s supported!" %supported_graphs)
 
         # Determine tau_max
-        if graph_type in ['dag', 'admg']: 
+        if graph_type in ['dag', 'admg', 'mag']: 
             self.tau_max = 0
 
-        elif graph_type in ['tsg_dag', 'tsg_admg']:
-            # tau_max is implicitely derived from
+        elif graph_type in ['tsg_dag', 'tsg_admg', 'tsg_mag']:
+            # tau_max is implicitly derived from
             # the dimensions 
             self.tau_max = graph.shape[2] - 1
 
-        elif graph_type in ['stationary_dag', 'stationary_admg']:
+        elif graph_type in ['stationary_dag', 'stationary_admg', 'stationary_mag']:
             # For a stationary DAG without hidden variables it's sufficient to consider
             # a tau_max that includes the parents of X, Y, M, and S. A conservative
             # estimate thereof is simply the lag-dimension of the stationary DAG plus
@@ -126,7 +150,24 @@ class CausalEffects(Graphs):
             maxlag_XYS = 0
             for varlag in self.X.union(self.Y).union(self.S):
                 maxlag_XYS = max(maxlag_XYS, abs(varlag[1]))
-            self.tau_max = maxlag_XYS + statgraph_tau_max
+            if tau_max is not None:
+                # User-specified time window. There is in general no finite
+                # tau_max that is provably sufficient for stationary adjustment
+                # (the optimal adjustment set can recede infinitely far into the
+                # past, e.g. along a collider chain), so the window is left to
+                # the user; if get_optimal_set() finds no valid set within it,
+                # a diagnostic suggests increasing tau_max.
+                if tau_max < maxlag_XYS:
+                    raise ValueError(
+                        "tau_max=%d is smaller than the maximal lag %d of X, Y, "
+                        "and S; choose tau_max >= %d."
+                        % (tau_max, maxlag_XYS, maxlag_XYS))
+                self.tau_max = tau_max
+            else:
+                # Default heuristic (NOT provably sufficient in general): the
+                # lag-dimension of the stationary graph plus the maximal lag of
+                # X, Y, S. Pass tau_max explicitly to widen the window.
+                self.tau_max = maxlag_XYS + statgraph_tau_max
         else:
             raise ValueError("graph_type invalid.")
 
@@ -143,6 +184,38 @@ class CausalEffects(Graphs):
                         verbosity=verbosity)
 
         self._check_XYS()
+
+        # X has no causal effect on nodes of Y that are not descendants of X.
+        # They are removed from Y: with such nodes in Y their descendants
+        # would be forbidden nodes although they do not lie on causal paths
+        # from X, and the optimal adjustment set can then be invalid for the
+        # other nodes of Y. If no node of Y is a descendant of X, Y is kept
+        # (no causal path, see below).
+        desX = self._get_descendants(self.X)
+        non_descendants = [y for y in self.listY if y not in desX]
+        if 0 < len(non_descendants) < len(self.listY):
+            warnings.warn(
+                "The nodes %s of Y are not descendants of X and are removed "
+                "from Y: X has no causal effect on them. The effect is "
+                "estimated for Y = %s."
+                % (non_descendants,
+                   [y for y in self.listY if y in desX]))
+            self.listY = [y for y in self.listY if y in desX]
+            self.Y = set(self.listY)
+            Y = self.listY
+
+        # Amenability gate for MAG graph types (Perkovic et al., JMLR 2018):
+        # adjustment sets exist only if every proper possibly-directed path
+        # from X to Y starts with a VISIBLE edge. For DAGs/ADMGs the graph is
+        # the causal model itself and no visibility condition applies.
+        if 'mag' in self.graph_type:
+            self._amenable = self.is_amenable(list(self.X), list(self.Y))
+            if not self._amenable and self.verbosity > 0:
+                print("Graph is NOT amenable w.r.t. (X, Y): some proper "
+                      "possibly-directed path from X to Y starts with an "
+                      "invisible edge; no valid adjustment set exists.")
+        else:
+            self._amenable = True
 
         self.ancX = self._get_ancestors(X)
         self.ancY = self._get_ancestors(Y)
@@ -174,9 +247,12 @@ class CausalEffects(Graphs):
         if len(self.S.intersection(self.Y.union(self.X))) > 0:
             raise ValueError("Conditions S overlap with X or Y.")
 
-        # # TODO: need to prove that this is sufficient for non-identifiability!
-        # if len(self.X.intersection(self._get_descendants(self.M))) > 0:
-        #     raise ValueError("Not identifiable: Overlap between X and des(M)")
+        # No explicit check for X overlapping des(M) (or des(Y)): then no valid
+        # adjustment set exists, since a path X' <- ... <- W -> ... -> Y with W
+        # a mediator (or Y itself) consists of forbidden nodes only, and
+        # get_optimal_set() returns False. The effect can still be identified
+        # by other means (e.g. Wright's method in linear models), so this is
+        # not an error here.
 
         if check_SM_overlap and len(self.S.intersection(self.M)) > 0:
             raise ValueError("Conditions S overlap with mediators M.")
@@ -226,10 +302,101 @@ class CausalEffects(Graphs):
         for xys in XYS:
             var, lag = xys 
             if var < 0 or var >= self.N:
-                raise ValueError("XYS vars must be in [0...N]")
+                raise ValueError("XYS vars must be in [0...N-1]")
             if lag < -self.tau_max or lag > 0:
                 raise ValueError("XYS lags must be in [-taumax...0]")
 
+
+    def _layout_nodes(self, nodes):
+        if nodes == 'X':
+            return self.listX
+        if nodes == 'S':
+            return self.listS
+        if nodes == 'Y':
+            return self.listY
+        raise ValueError("nodes must be 'X', 'S' or 'Y'.")
+
+    def get_intervention_layout(self, dataframe=None, nodes='X'):
+        """Returns the columns of intervention_data (or conditions_data, or
+        of the predicted effect).
+
+        Each node of X is one block of columns, in the order of X. With
+        vector_vars in the dataframe, a block has one column per component,
+        in the order of dataframe.vector_vars, shifted by the lag of the
+        node. Without vector_vars, every node is one column.
+
+        Parameters
+        ----------
+        dataframe : data object, optional (default: None)
+            Tigramite dataframe object. If None, the dataframe of the last
+            fit is used.
+        nodes : {'X', 'S', 'Y'}
+            Layout of intervention_data ('X'), conditions_data ('S') or the
+            predicted effect ('Y').
+
+        Returns
+        -------
+        layout : list of tuples
+            One entry (node, (component_var, component_lag)) per column.
+        """
+        if dataframe is None:
+            dataframe = getattr(self, 'dataframe', None)
+        if dataframe is None:
+            raise ValueError("Pass the dataframe or fit the model first.")
+        return _node_components(dataframe, self._layout_nodes(nodes))
+
+    def build_intervention_data(self, values, dataframe=None, nodes='X'):
+        """Builds intervention_data (or conditions_data) from a dictionary.
+
+        Parameters
+        ----------
+        values : dict
+            {node: values} for every node of X (or S). For a node with d
+            components, values is a number (d = 1), an array of shape (d,)
+            for one intervention, or of shape (n_interventions, d). For a
+            scalar node, an array of shape (n_interventions,) is also
+            possible. Nodes with a single intervention are repeated to the
+            number of interventions of the other nodes.
+        dataframe : data object, optional (default: None)
+            Tigramite dataframe object. If None, the dataframe of the last
+            fit is used.
+        nodes : {'X', 'S'}
+            Build intervention_data ('X') or conditions_data ('S').
+
+        Returns
+        -------
+        data : numpy array of shape (n_interventions, number of columns)
+            Columns as in get_intervention_layout.
+        """
+        if nodes not in ('X', 'S'):
+            raise ValueError("nodes must be 'X' or 'S'.")
+        layout = self.get_intervention_layout(dataframe=dataframe,
+                                              nodes=nodes)
+        node_list = self._layout_nodes(nodes)
+        if set(values) != set(node_list):
+            raise ValueError("values must have exactly the nodes %s as keys, "
+                             "got %s." % (str(node_list), str(list(values))))
+        blocks = []
+        for node in node_list:
+            dim = sum(1 for n, _ in layout if n == node)
+            block = np.asarray(values[node], dtype=float)
+            if block.ndim == 0:
+                block = block.reshape(1, 1)
+            elif block.ndim == 1:
+                block = block.reshape(-1, 1) if dim == 1 else block.reshape(1, -1)
+            if block.ndim != 2 or block.shape[1] != dim:
+                raise ValueError("Node %s has %d component(s); its values "
+                                 "have shape %s." % (str(node), dim,
+                                 str(np.shape(values[node]))))
+            blocks.append(block)
+        n_interventions = max(len(block) for block in blocks)
+        for node, block in zip(node_list, blocks):
+            if len(block) not in (1, n_interventions):
+                raise ValueError("Node %s has %d interventions, other nodes "
+                                 "have %d." % (str(node), len(block),
+                                               n_interventions))
+        return np.hstack([np.repeat(block, n_interventions // len(block),
+                                    axis=0) for block in blocks])
 
     def check_XYS_paths(self):
         """Check whether one can remove nodes from X and Y with no proper causal paths.
@@ -239,7 +406,10 @@ class CausalEffects(Graphs):
         X, Y : cleaned lists of X and Y with irrelevant nodes removed.
         """
 
-        # TODO: Also check S...
+        # S is not pruned: the conditions define the estimand. __init__
+        # checks their overlap with X, Y and M and raises an error if S
+        # contains descendants of Y; an overlap with the descendants of X
+        # only gives a note (verbosity > 0).
         oldX = self.X.copy()
         oldY = self.Y.copy()
 
@@ -254,7 +424,7 @@ class CausalEffects(Graphs):
 
         Y = set([y for y in self.Y if y in self.desX])
 
-        # Also require that all x in X have proper path to Y or S,
+        # Also require that all x in X have a proper path to Y or S,
         # that is, the first link goes out of x 
         # and into path nodes
         mediators_S = self.get_mediators(start=self.X, end=self.S)
@@ -263,11 +433,11 @@ class CausalEffects(Graphs):
 
         if set(oldX) != set(X) and self.verbosity > 0:
             print("Consider pruning X = %s to X = %s " %(oldX, X) +
-                  "since only these have causal path to Y")
+                  "since only these have a causal path to Y")
 
         if set(oldY) != set(Y) and self.verbosity > 0:
             print("Consider pruning Y = %s to Y = %s " %(oldY, Y) +
-                  "since only these have causal path from X")
+                  "since only these have a causal path from X")
 
         return (list(X), list(Y))
 
@@ -294,9 +464,14 @@ class CausalEffects(Graphs):
         
         Returns
         -------
-        Oset_S : False or list or tuple of lists
+        Oset_S : False or list or tuple of sets
             Returns optimal adjustment set if a valid set exists, otherwise False.
         """
+        # In a non-amenable MAG no valid adjustment set exists (some proper
+        # possibly-directed path from X to Y starts with an invisible edge).
+        if not getattr(self, "_amenable", True):
+            return False
+
 
 
         # Needed for optimality theorem where Osets for alternative S are tested
@@ -503,7 +678,11 @@ class CausalEffects(Graphs):
         #
         # Cond. I
         #
-        parents, colliders, collider_parents, _ = self.get_optimal_set(return_separate_sets=True)
+        separate_sets = self.get_optimal_set(return_separate_sets=True)
+        if separate_sets is False:
+            # No valid adjustment set exists
+            return False
+        parents, colliders, collider_parents, _ = separate_sets
         Oset = parents.union(colliders).union(collider_parents)
         n_nodes = self._get_all_spouses(self.Y.union(self.M).union(colliders)) - self.forbidden_nodes - Oset - self.S - self.Y - self.M - colliders
 
@@ -551,12 +730,43 @@ class CausalEffects(Graphs):
         return optimality
 
     def _check_validity(self, Z):
-        """Checks whether Z is a valid adjustment set."""
+        """Checks whether Z is a valid adjustment set.
 
+        Z is valid (generalized adjustment criterion) if it contains no
+        forbidden node, i.e., no node of X and no descendant of a node on a
+        causal path from X to Y (Y and the mediators), and if Z together
+        with the conditions S blocks all non-causal paths from X to Y. Nodes
+        of S are not counted as forbidden here (S may contain descendants of
+        mediators, see the constructor).
+        """
+
+        # A False/None Z means no adjustment set was found (e.g. none exists
+        # within the current tau_max). It is not a valid adjustment set.
+        if Z is False or Z is None:
+            return False
+
+        # In a non-amenable MAG no set is a valid adjustment set: some causal
+        # path starts with an invisible edge, i.e. a represented member of the
+        # equivalence class carries confounding that no covariate set removes.
+        if not getattr(self, "_amenable", True):
+            return False
+
+        Z = set(Z)
+
+        # Adjusting for a forbidden node blocks a causal path or opens a
+        # path through a descendant of Y or of a mediator. (Without a causal
+        # path from X to Y there are no nodes on causal paths and hence no
+        # forbidden nodes in the sense of the criterion.)
+        if (not self.no_causal_path
+                and len((Z - self.S).intersection(self.forbidden_nodes)) > 0):
+            return False
+
+        # The effect is estimated given the conditions S, so the non-causal
+        # paths have to be blocked by Z and S together
         # causal_children = list(self.M.union(self.Y))
         backdoor_path = self._check_path(#graph=self.graph, 
             start=list(self.X), end=list(self.Y), 
-                            conditions=list(Z), 
+                            conditions=list(Z.union(self.S)), 
                             # causal_children=causal_children,
                             path_type = 'non_causal')
 
@@ -576,6 +786,11 @@ class CausalEffects(Graphs):
         Artificial Intelligence, Elsevier, 2019, 270, 1-40
 
         """
+        # In a non-amenable MAG no valid adjustment set exists (some proper
+        # possibly-directed path from X to Y starts with an invisible edge).
+        if not getattr(self, "_amenable", True):
+            return False
+
 
         vancs = self.vancs.copy()
 
@@ -648,8 +863,8 @@ class CausalEffects(Graphs):
 
         def find_sep(I, R):
             Rprime = R - self.X - self.Y
-            # TODO: anteriors and NOT ancestors where
-            # anteriors include --- links in causal paths
+            # Ancestors suffice: the supported graphs have no undirected
+            # ('---') links, for which anteriors would be needed.
             # print(I)
             XYI = list(self.X.union(self.Y).union(I))
             # print(XYI)
@@ -737,18 +952,28 @@ class CausalEffects(Graphs):
         mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
             Masking mode: Indicators for which variables in the dependence
             measure I(X; Y | Z) the samples should be masked. If None, the mask
-            is not used. Explained in tutorial on masking and missing values.
+            is not used. Explained in the tutorial on masking and missing values.
         ignore_identifiability : bool
             Only applies to adjustment sets supplied by user. Ignores if that 
             set leads to a non-identifiable effect.
         """
 
+        # Stored also without a causal path: predict_total_effect needs it
+        # for the (vectorized) dimensions of X, Y and S
+        self.dataframe = dataframe
+        _check_component_overlaps(dataframe, self.listX, self.listY,
+                                  conditions=self.listS)
+
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
+            # E[Y | do(X=x)] does not depend on x: it is E[Y], or E[Y | S=s]
+            # with conditions S, estimated on the samples of a fit
+            self._fit_no_causal_path(dataframe, estimator,
+                                     conditional_estimator, data_transform,
+                                     mask_type)
             return self
 
-        self.dataframe = dataframe
         self.conditional_estimator = conditional_estimator
 
         # if self.dataframe.has_vector_data:
@@ -811,9 +1036,18 @@ class CausalEffects(Graphs):
         Parameters
         ----------
         intervention_data : numpy array
-            Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
-        conditions_data : data object, optional
-            Numpy array of shape (n_interventions, len(S)) that contains the S=s values.
+            Numpy array of shape (n_interventions, len(X)) that contains the
+            do(X) values. With vector_vars in the dataframe, len(X) counts the
+            components: one column per component, nodes in the order of X and
+            components in the order of dataframe.vector_vars. A vector-valued
+            X and several nodes in X can be combined. get_intervention_layout
+            lists the columns; build_intervention_data builds the array from
+            a dictionary {node: values}.
+        conditions_data : numpy array, optional
+            Numpy array of shape (n_interventions, len(S)) that contains the
+            S=s values. With vector_vars, len(S) counts the components as for
+            X (get_intervention_layout and build_intervention_data with
+            nodes='S').
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
         return_further_pred_results : bool, optional (default: False)
@@ -829,8 +1063,10 @@ class CausalEffects(Graphs):
         
         Returns
         -------
-        Results from prediction: an array of shape  (n_interventions, len(Y)).
-        If estimate_confidence = True, then a tuple is returned.
+        Results from prediction: an array of shape (n_interventions,) if Y
+        has a single component, else (n_interventions, len(Y)), with len(Y)
+        the number of components of Y.
+        If return_further_pred_results = True, then a tuple is returned.
         """
 
         def get_vectorized_length(W):
@@ -862,7 +1098,11 @@ class CausalEffects(Graphs):
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
-            return np.zeros((len(intervention_data), len(self.listY)))
+            # Same shape as the fitted prediction: 1-D for a single target
+            pred = self._predict_no_causal_path(
+                len(intervention_data), conditions_data,
+                transform_interventions_and_prediction)
+            return pred.ravel() if pred.shape[1] == 1 else pred
 
         effect = self.model.get_general_prediction(
             intervention_data=intervention_data,
@@ -875,6 +1115,58 @@ class CausalEffects(Graphs):
 
         return effect
 
+    def _observed_xys(self, dataframe, mask_type):
+        """Arrays of shape (samples, components) of X, Y and S on the samples
+        of a fit (cut_off 'tau_max', as the fitted models)."""
+        array, xyz, _ = dataframe.construct_array(
+            X=self.listX, Y=self.listY, Z=self.listS, tau_max=self.tau_max,
+            mask_type=mask_type, cut_off='tau_max', remove_overlaps=True,
+            verbosity=self.verbosity)
+        return array[xyz == 0].T, array[xyz == 1].T, array[xyz == 2].T
+
+    def _fit_no_causal_path(self, dataframe, estimator, conditional_estimator,
+                            data_transform, mask_type, use_conditions=True):
+        """Fit E[Y] (or E[Y | S=s]) for predictions without a causal path from
+        X to Y. A data_transform is applied as in Models: predictions are in
+        transformed units unless transform_interventions_and_prediction."""
+        _, y_arr, s_arr = self._observed_xys(dataframe, mask_type)
+        if not use_conditions:
+            s_arr = s_arr[:, :0]
+        fit = {'y_transform': None, 's_transform': None}
+        if data_transform is not None:
+            fit['y_transform'] = deepcopy(data_transform).fit(y_arr)
+            y_arr = fit['y_transform'].transform(y_arr)
+            if s_arr.shape[1] > 0:
+                fit['s_transform'] = deepcopy(data_transform).fit(s_arr)
+                s_arr = fit['s_transform'].transform(s_arr)
+        if s_arr.shape[1] > 0:
+            model = deepcopy(conditional_estimator if conditional_estimator
+                             is not None else estimator)
+            model.fit(s_arr, y_arr if y_arr.shape[1] > 1 else y_arr.ravel())
+            fit['model'] = model
+        else:
+            fit['mean'] = y_arr.mean(axis=0)
+        self._no_path_fit = fit
+
+    def _predict_no_causal_path(self, n_interventions, conditions_data=None,
+                                transform=False):
+        """Predictions of shape (n_interventions, len(Y)) without a causal
+        path: E[Y], or E[Y | S=s] for the rows of conditions_data."""
+        fit = getattr(self, '_no_path_fit', None)
+        if fit is None:
+            raise ValueError("Model not yet fitted.")
+        if 'model' in fit:
+            cond = np.asarray(conditions_data, dtype=float)
+            if transform and fit['s_transform'] is not None:
+                cond = fit['s_transform'].transform(cond)
+            pred = np.asarray(fit['model'].predict(cond), dtype=float)
+            pred = pred.reshape(n_interventions, -1)
+        else:
+            pred = np.tile(fit['mean'], (n_interventions, 1))
+        if transform and fit['y_transform'] is not None:
+            pred = fit['y_transform'].inverse_transform(pred)
+        return pred
+
     def fit_wright_effect(self,
         dataframe, 
         mediation=None,
@@ -886,6 +1178,11 @@ class CausalEffects(Graphs):
         """Returns a fitted model for the total or mediated causal effect of X on Y 
            potentially through mediator variables.
 
+        X can be multivariate in two ways, also together: a node of X can be
+        a vector-valued variable (vector_vars in the dataframe), and X can
+        have several nodes. The effect is linear, so conditions S do not
+        change it and are not used.
+
         Parameters
         ----------
         dataframe : data object
@@ -894,42 +1191,102 @@ class CausalEffects(Graphs):
             optionally a mask of the same shape and a missing values flag.
         mediation : None, 'direct', or list of tuples
             If None, total effect is estimated, if 'direct' then only the direct effect is estimated,
-            else only those causal paths are considerd that pass at least through one of these mediator nodes.
+            else only those causal paths are considered that pass at least through one of these mediator nodes.
         method : {'parents', 'links_coeffs', 'optimal'}
             Method to use for estimating Wright's path coefficients. If 'optimal', 
             the Oset is used, if 'links_coeffs', the coefficients in links_coeffs are used,
             if 'parents', the parents are used (only valid for DAGs).
         links_coeffs : dict
             Only used if method = 'links_coeffs'.
-            Dictionary of format: {0:[((i, -tau), coeff),...], 1:[...],
+            Dictionary of format: {0:[((i, -tau), coeff, func),...], 1:[...],
             ...} for all variables where i must be in [0..N-1] and tau >= 0 with
-            number of variables N. coeff must be a float.
+            number of variables N, as in the links of
+            toymodels.structural_causal_processes (func is ignored). coeff must
+            be a float, or for vector_vars an array of shape (d_j, d_i) with
+            the numbers of components d_j of variable j and d_i of variable i
+            (also a float times the identity must be given as an array).
+            Other shapes raise a ValueError.
         data_transform : None
             Not implemented for Wright estimator. Complicated for missing samples.
         mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
             Masking mode: Indicators for which variables in the dependence
             measure I(X; Y | Z) the samples should be masked. If None, the mask
-            is not used. Explained in tutorial on masking and missing values.
-        """
+            is not used. Explained in the tutorial on masking and missing values.
 
-        if self.no_causal_path:
-            if self.verbosity > 0:
-                print("No causal path from X to Y exists.")
-            return self
+        Notes
+        -----
+        Wright's method multiplies the coefficients of the directed links
+        along the causal paths, so a link must be a direct causal mechanism:
+        the graph must be a DAG or an ADMG. In a MAG a link X --> Y only
+        means that X is an ancestor of Y, and MAG graph types raise a
+        ValueError; use ``fit_total_effect`` (adjustment) instead.
+        """
+        if 'mag' in self.graph_type:
+            raise ValueError(
+                "Wright's method needs a DAG or ADMG, in which a link is a "
+                "direct causal mechanism; graph_type=%r is a MAG, in which a "
+                "link only says that X is an ancestor of Y. Use "
+                "fit_total_effect (adjustment) instead." % self.graph_type)
+
+        # Stored also without a causal path: predict_wright_effect needs it
+        # for the (vectorized) dimensions of X and Y
+        self.dataframe = dataframe
+        _check_component_overlaps(dataframe, self.listX, self.listY,
+                                  conditions=self.listS)
 
         if data_transform is not None:
             raise ValueError("data_transform not implemented for Wright estimator."
                              " You can preprocess data yourself beforehand.")
 
+        if self.no_causal_path:
+            if self.verbosity > 0:
+                print("No causal path from X to Y exists.")
+            # E[Y | do(X=x)] = E[Y] for every x
+            self._fit_no_causal_path(self.dataframe, None, None, None,
+                                     mask_type, use_conditions=False)
+            return self
+
         import sklearn.linear_model
 
-        self.dataframe = dataframe
-        if self.dataframe.has_vector_data:
-            raise ValueError("vector_vars in DataFrame cannot be used together with Wright method!"
-                             " You can either 1) estimate vector-valued effects by using multivariate (X, Y, S)"
-                             " together with assuming a graph at the level of the components of (X, Y, S), "
-                             " or 2) use vector_vars together with fit_total_effect and an estimator"
-                             " that supports multiple outputs.")
+        # Wright's method now supports vector-valued variables (vector_vars).
+        # Each macro node (j, tau) expands to a contiguous block of micro
+        # components self.dataframe.vector_vars[j] (each a (component_var,
+        # component_lag) pair). A "path coefficient" coeffs[(j,tauj)][(i,taui)]
+        # then becomes a Jacobian *block* of shape (d_j, d_i) rather than a
+        # scalar, and the per-path product becomes a chain of matrix products.
+        # The within-block dynamics are NOT identified by the macro path graph;
+        # they are absorbed into the linear regression of each macro node on its
+        # macro parents. The macro graph must be a DAG for method='parents'.
+        self._wright_vector = self.dataframe.has_vector_data
+
+        def _block_dim(node):
+            # Number of micro components of a macro node (j, tau).
+            return len(self.dataframe.vector_vars[node[0]])
+
+        def _vectorize_nodes(nodes):
+            # Mirror DataFrame.construct_array's vectorize()+dedup so we can map
+            # predictor columns back to the macro parent that produced them.
+            from collections import OrderedDict
+            out = []
+            for (var, lag) in nodes:
+                for (cvar, clag) in self.dataframe.vector_vars[var]:
+                    out.append((cvar, clag + lag))
+            return list(OrderedDict.fromkeys(out))
+
+        def _parent_column_blocks(parents):
+            # Returns {parent: list_of_column_indices} into the predictor array
+            # that get_general_fitted_model builds for X=parents, Z=[]/extraZ=[].
+            # Components are laid out in vectorized(parents) order after dedup,
+            # which is exactly the predictor (xyz==0) column order.
+            vectorized = _vectorize_nodes(parents)
+            col_of = {comp: k for k, comp in enumerate(vectorized)}
+            blocks = {}
+            for (var, lag) in parents:
+                cols = []
+                for (cvar, clag) in self.dataframe.vector_vars[var]:
+                    cols.append(col_of[(cvar, clag + lag)])
+                blocks[(var, lag)] = cols
+            return blocks
 
         estimator = sklearn.linear_model.LinearRegression()
 
@@ -969,7 +1326,24 @@ class CausalEffects(Graphs):
                     i, taui = par
                     taui_shifted = taui + tauj
                     max_lag = max(abs(par[1]), max_lag)
-                    coeffs[medy][(i, taui_shifted)] = coeff #self.fit_results[j][(j, 0)]['model'].coef_[ipar]
+                    # For vector_vars, coeff must be a (d_medy, d_par) array;
+                    # for scalar variables a float, coerced to a 1x1 block so
+                    # the downstream matrix-chain product is uniform. Other
+                    # shapes would be broadcast silently, so they are refused.
+                    coeff = np.asarray(coeff, dtype=float)
+                    shape = (len(dataframe.vector_vars[j]),
+                             len(dataframe.vector_vars[i]))
+                    if coeff.shape != shape and not (
+                            coeff.size == 1 and shape == (1, 1)):
+                        raise ValueError(
+                            "links_coeffs: the coefficient of the link "
+                            "(%d, %d) --> %d must be %s, got shape %s."
+                            % (i, taui, j,
+                               'a float' if shape == (1, 1) else
+                               'an array of shape (d_%d, d_%d) = %s (the '
+                               'numbers of components of the variables)'
+                               % (j, i, shape), coeff.shape))
+                    coeffs[medy][(i, taui_shifted)] = np.atleast_2d(coeff)
 
             self.model.tau_max = max_lag
             # print(coeffs)
@@ -997,7 +1371,11 @@ class CausalEffects(Graphs):
                         tau_max=self.tau_max,
                         cut_off='tau_max',
                         return_data=False)
-                    coeffs[medy][par] = fit_res['model'].coef_[0]
+                    # Predictor columns are vectorize([par]) followed by
+                    # vectorize(oset); the par block is the leading d_par columns.
+                    coef = np.atleast_2d(fit_res['model'].coef_)  # (d_medy, d_pred)
+                    d_par = _block_dim(par)
+                    coeffs[medy][par] = coef[:, :d_par]
 
         elif method == 'parents':
             coeffs = {}
@@ -1021,29 +1399,35 @@ class CausalEffects(Graphs):
                     cut_off='tau_max',
                     return_data=False)
 
-                for ipar, par in enumerate(list(all_parents)):
-                    # print(par, fit_res['model'].coef_)
-                    coeffs[medy][par] = fit_res['model'].coef_[0][ipar]
+                coef = np.atleast_2d(fit_res['model'].coef_)  # (d_medy, total_pred)
+                col_blocks = _parent_column_blocks(list(all_parents))
+                for par in list(all_parents):
+                    cols = col_blocks[par]
+                    coeffs[medy][par] = coef[:, cols]  # (d_medy, d_par)
 
         else:
             raise ValueError("method must be 'optimal', 'links_coeffs', or 'parents'.")
         
         # Effect is sum over products over all path coefficients
-        # from x in X to y in Y
+        # from x in X to y in Y. With vector_vars each factor coeffs[(j,tauj)][(i,taui)]
+        # is a (d_j, d_i) = (downstream, upstream) block; composing along the path
+        # x -> ... -> y yields a (d_y, d_x) block via left-multiplication, since the
+        # path is walked upstream->downstream. Scalars are 1x1 blocks, so the same
+        # code reproduces the original scalar behaviour exactly.
         effect = {}
         for (x, y) in itertools.product(self.listX, self.listY):
-            effect[(x, y)] = 0.
+            d_x = _block_dim(x)
+            d_y = _block_dim(y)
+            effect[(x, y)] = np.zeros((d_y, d_x))
             for causal_path in causal_paths[x][y]:
-                effect_here = 1.
-                # print(x, y, causal_path)
+                effect_here = None
                 for index, node in enumerate(causal_path[:-1]):
                     i, taui = node
                     j, tauj = causal_path[index + 1]
-                    # tau_ij = abs(tauj - taui)
-                    # print((j, tauj), (i, taui))
-                    effect_here *= coeffs[(j, tauj)][(i, taui)]
+                    M = np.atleast_2d(coeffs[(j, tauj)][(i, taui)])  # (d_j, d_i)
+                    effect_here = M if effect_here is None else M @ effect_here
 
-                effect[(x, y)] += effect_here
+                effect[(x, y)] = effect[(x, y)] + effect_here
                
         # Make fitted coefficients available as attribute
         self.coeffs = coeffs
@@ -1056,16 +1440,34 @@ class CausalEffects(Graphs):
         self.model.cut_off = 'tau_max' # 'max_lag_or_tau_max'
 
         class dummy_fit_class():
-            def __init__(self, y_here, listX_here, effect_here):
-                dim = len(listX_here)
-                self.coeff_array = np.array([effect_here[(x, y_here)] for x in listX_here]).reshape(dim, 1)
+            def __init__(self, y_here, listX_here, effect_here, mean_x,
+                         mean_y):
+                # coeff_array maps stacked micro-X (sum_x d_x) to micro-Y (d_y).
+                # effect_here[(x, y)] is a (d_y, d_x) block; we stack its
+                # transpose (d_x, d_y) over x so that X_micro @ coeff_array
+                # gives the d_y-dimensional prediction. For scalar variables
+                # every d == 1 and this reduces to the original (len(X), 1) array.
+                blocks = [np.atleast_2d(effect_here[(x, y_here)]).T
+                          for x in listX_here]  # each (d_x, d_y)
+                self.coeff_array = np.vstack(blocks)  # (sum_x d_x, d_y)
+                # Intercept as for adjustment: the prediction at the mean of
+                # X is the mean of Y, i.e. E[Y | do(x)] = E[Y] + B (x - E[X])
+                self.intercept = mean_y - mean_x @ self.coeff_array
             def predict(self, X):
-                return np.dot(X, self.coeff_array).squeeze()
+                return (np.dot(X, self.coeff_array) + self.intercept).squeeze()
+
+        # Means of X and Y on the samples of a fit, for the intercept
+        x_obs, y_obs, _ = self._observed_xys(self.dataframe, mask_type)
+        mean_x = x_obs.mean(axis=0)
+        mean_y_all = y_obs.mean(axis=0)
+        y_offsets = np.cumsum([0] + [_block_dim(y) for y in self.listY])
 
         fit_results = {}
-        for y in self.listY:
+        for iy, y in enumerate(self.listY):
             fit_results[y] = {}
-            fit_results[y]['model'] = dummy_fit_class(y, self.listX, effect)
+            fit_results[y]['model'] = dummy_fit_class(
+                y, self.listX, effect, mean_x,
+                mean_y_all[y_offsets[iy]:y_offsets[iy + 1]])
             fit_results[y]['data_transform'] = deepcopy(data_transform)
 
         # self.effect = effect
@@ -1076,36 +1478,58 @@ class CausalEffects(Graphs):
         intervention_data, 
         pred_params=None,
         ):
-        """Predict linear effect of intervention with fitted Wright-model.
+        """Predict the effect of an intervention with the fitted Wright model.
+
+        Returns E[Y | do(X=x)] = E[Y] + B (x - E[X]), with B the effect
+        estimated from the path coefficients and the means estimated on the
+        samples of the fit, as for adjustment (intercept). The effect of a
+        change of x is the difference of two predictions. Without a causal
+        path from X to Y the prediction is E[Y].
 
         Parameters
         ----------
         intervention_data : numpy array
-            Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            Numpy array of shape (n_interventions, len(X)) that contains the
+            do(X) values. With vector_vars in the dataframe, len(X) counts the
+            components: one column per component, nodes in the order of X and
+            components in the order of dataframe.vector_vars.
+            get_intervention_layout lists the columns; build_intervention_data
+            builds the array from a dictionary {node: values}.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
 
         Returns
         -------
-        Results from prediction: an array of shape  (n_interventions, len(Y)).
+        Results from prediction: an array of shape (n_interventions, len(Y))
+            for scalar variables. If vector_vars are used, the shape is
+            (n_interventions, sum_y d_y), with the micro components of each
+            macro target Y concatenated in self.listY order (and within each
+            target in dataframe.vector_vars order).
         """
 
-        lenX = len(self.listX)
-        lenY = len(self.listY)
+        def _block_dim(node):
+            return len(self.dataframe.vector_vars[node[0]])
+
+        # Micro (component) dimensions; for scalar variables these all equal 1
+        # and the logic below reduces exactly to the original implementation.
+        x_dims = [_block_dim(x) for x in self.listX]
+        y_dims = [_block_dim(y) for y in self.listY]
+        lenX = sum(x_dims)
+        lenY = sum(y_dims)
+        y_offsets = np.cumsum([0] + y_dims)
 
         if intervention_data.shape[1] != lenX:
-            raise ValueError("intervention_data.shape[1] must be len(X).")
+            raise ValueError("intervention_data.shape[1] must be the total "
+                             "(vectorized) dimension of X, i.e. %d." % lenX)
 
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
-            return np.zeros((len(intervention_data), len(self.Y)))
+            return self._predict_no_causal_path(len(intervention_data))
 
         n_interventions, _ = intervention_data.shape
 
-
         predicted_array = np.zeros((n_interventions, lenY))
-        pred_dict = {}
         for iy, y in enumerate(self.listY):
             # Print message
             if self.verbosity > 1:
@@ -1120,26 +1544,19 @@ class CausalEffects(Graphs):
             if y not in self.model.fit_results:
                 raise ValueError("y = %s not yet fitted" % str(y))
 
-            # data_transform is too complicated for Wright estimator
-            # Transform the data if needed
-            # fitted_data_transform = self.model.fit_results[y]['fitted_data_transform']
-            # if fitted_data_transform is not None:
-            #     intervention_data = fitted_data_transform['X'].transform(X=intervention_data)
+            y0, y1 = y_offsets[iy], y_offsets[iy + 1]
 
             # Now iterate through interventions (and potentially S)
             for index, dox_vals in enumerate(intervention_data):
-                # Construct XZS-array
-                intervention_array = dox_vals.reshape(1, lenX) 
-                predictor_array = intervention_array
+                # Construct XZS-array over the full (vectorized) X dimension
+                predictor_array = dox_vals.reshape(1, lenX)
 
                 predicted_vals = self.model.fit_results[y]['model'].predict(
-                X=predictor_array, **pred_params)
-                predicted_array[index, iy] = predicted_vals.mean()
-
-                # data_transform is too complicated for Wright estimator
-                # if fitted_data_transform is not None:
-                #     rescaled = fitted_data_transform['Y'].inverse_transform(X=predicted_array[index, iy].reshape(-1, 1))
-                #     predicted_array[index, iy] = rescaled.squeeze()
+                    X=predictor_array, **pred_params)
+                predicted_vals = np.atleast_1d(np.asarray(predicted_vals))
+                # predicted_vals has the d_y micro components of this target;
+                # write them into the corresponding output columns.
+                predicted_array[index, y0:y1] = predicted_vals.reshape(-1)[:y1 - y0]
 
         return predicted_array
 
@@ -1152,7 +1569,7 @@ class CausalEffects(Graphs):
         
         Bootstraps for tau=0 are drawn from [max_lag, ..., T] and all lagged
         variables constructed in DataFrame.construct_array are consistently
-        shifted with respect to this bootsrap sample to ensure that lagged
+        shifted with respect to this bootstrap sample to ensure that lagged
         relations in the bootstrap sample are preserved.
 
         This function fits the models, predict_bootstrap_of can then be used
@@ -1187,7 +1604,8 @@ class CausalEffects(Graphs):
         # to make available adjustment set etc
         getattr(self, method)(**method_args)
 
-        self.original_model = deepcopy(self.model)
+        # There is no fitted model if no causal path from X to Y exists
+        self.original_model = deepcopy(getattr(self, 'model', None))
 
         if self.verbosity > 0:
             print("\n##\n## Running Bootstrap of %s " % method +
@@ -1212,7 +1630,7 @@ class CausalEffects(Graphs):
 
             # Call method and save fitted model
             getattr(self, method)(**method_args_bootstrap)
-            self.bootstrap_results[b] = deepcopy(self.model)
+            self.bootstrap_results[b] = deepcopy(getattr(self, 'model', None))
 
         # Reset model
         self.model = self.original_model
@@ -1254,9 +1672,6 @@ class CausalEffects(Graphs):
         # def get_vectorized_length(W):
         #     return sum([len(self.dataframe.vector_vars[w[0]]) for w in W])
 
-        lenX = len(self.listX)
-        lenS = len(self.listS)
-        lenY = len(self.listY)
 
         n_interventions, _ = method_args['intervention_data'].shape
 
@@ -1288,236 +1703,3 @@ class CausalEffects(Graphs):
             return bootstrap_predicted_array, confidence_interval
 
         return confidence_interval
-
-
-if __name__ == '__main__':
-    
-    # Consider some toy data
-    import tigramite
-    import tigramite.toymodels.structural_causal_processes as toys
-    import tigramite.data_processing as pp
-    import tigramite.plotting as tp
-    from matplotlib import pyplot as plt
-    import sys
-
-    import sklearn
-    from sklearn.linear_model import LinearRegression, LogisticRegression
-    from sklearn.preprocessing import StandardScaler
-    from sklearn.neural_network import MLPRegressor
-
-
-    # def lin_f(x): return x
-    # coeff = .5
- 
-    # links_coeffs = {0: [((0, -1), 0.5, lin_f)],
-    #          1: [((1, -1), 0.5, lin_f), ((0, -1), 0.5, lin_f)],
-    #          2: [((2, -1), 0.5, lin_f), ((1, 0), 0.5, lin_f)]
-    #          }
-    # T = 1000
-    # data, nonstat = toys.structural_causal_process(
-    #     links_coeffs, T=T, noises=None, seed=7)
-    # dataframe = pp.DataFrame(data)
-
-    # graph = CausalEffects.get_graph_from_dict(links_coeffs)
-
-    # original_graph = np.array([[['', ''],
-    #     ['-->', ''],
-    #     ['-->', ''],
-    #     ['', '']],
-
-    #    [['<--', ''],
-    #     ['', '-->'],
-    #     ['-->', ''],
-    #     ['-->', '']],
-
-    #    [['<--', ''],
-    #     ['<--', ''],
-    #     ['', '-->'],
-    #     ['-->', '']],
-
-    #    [['', ''],
-    #     ['<--', ''],
-    #     ['<--', ''],
-    #     ['', '-->']]], dtype='<U3')
-    # graph = np.copy(original_graph)
-
-    # # Add T <-> Reco and T 
-    # graph[2,3,0] = '+->' ; graph[3,2,0] = '<-+'
-    # graph[1,3,1] = '<->' #; graph[2,1,0] = '<--'
-
-    # added = np.zeros((4, 4, 1), dtype='<U3')
-    # added[:] = ""
-    # graph = np.append(graph, added , axis=2)
-
-
-    # X = [(1, 0)]
-    # Y = [(3, 0)]
-
-    # # # Initialize class as `stationary_dag`
-    # causal_effects = CausalEffects(graph, graph_type='stationary_admg', 
-    #                             X=X, Y=Y, S=None, 
-    #                             hidden_variables=None, 
-    #                             verbosity=0)
-
-    # print(causal_effects.get_optimal_set())
-
-    # tp.plot_time_series_graph(
-    #     graph = graph,
-    #     save_name='Example_graph_in.pdf',
-    #     # special_nodes=special_nodes,
-    #     # var_names=var_names,
-    #     figsize=(6, 4),
-    #     )
-
-    # tp.plot_time_series_graph(
-    #     graph = causal_effects.graph,
-    #     save_name='Example_graph_out.pdf',
-    #     # special_nodes=special_nodes,
-    #     # var_names=var_names,
-    #     figsize=(6, 4),
-    #     )
-
-    # causal_effects.fit_wright_effect(dataframe=dataframe, 
-    #                         # links_coeffs = links_coeffs,
-    #                         # mediation = [(1, 0), (1, -1), (1, -2)]
-    #                         )
-
-    # intervention_data = 1.*np.ones((1, 1))
-    # y1 = causal_effects.predict_wright_effect( 
-    #         intervention_data=intervention_data,
-    #         )
-
-    # intervention_data = 0.*np.ones((1, 1))
-    # y2 = causal_effects.predict_wright_effect( 
-    #         intervention_data=intervention_data,
-    #         )
-
-    # beta = (y1 - y2)
-    # print("Causal effect is %.5f" %(beta))
-
-    # tp.plot_time_series_graph(
-    #     graph = causal_effects.graph,
-    #     save_name='Example_graph.pdf',
-    #     # special_nodes=special_nodes,
-    #     var_names=var_names,
-    #     figsize=(8, 4),
-    #     )
-
-    T = 10000
-    def lin_f(x): return x
-
-    auto_coeff = 0.
-    coeff = 2.
-
-    links = {
-            0: [((0, -1), auto_coeff, lin_f)], 
-            1: [((1, -1), auto_coeff, lin_f)], 
-            2: [((2, -1), auto_coeff, lin_f), ((0, 0), coeff, lin_f)],
-            3: [((3, -1), auto_coeff, lin_f)], 
-            }
-    data, nonstat = toys.structural_causal_process(links, T=T, 
-                                noises=None, seed=7)
-
-
-    # # Create some missing values
-    # data[-10:,:] = 999.
-    # var_names = range(2)
-
-    dataframe = pp.DataFrame(data,
-                    vector_vars={0:[(0,0), (1,0)], 
-                                 1:[(2,0), (3,0)]}
-                    )
-
-    # # Construct expert knowledge graph from links here 
-    aux_links = {0: [(0, -1)],
-                 1: [(1, -1), (0, 0)],
-              }
-    # # Use staticmethod to get graph
-    graph = CausalEffects.get_graph_from_dict(aux_links, tau_max=2)
-    # graph = np.array([['', '-->'],
-    #                   ['<--', '']], dtype='<U3')
-    
-    # # We are interested in lagged total effect of X on Y
-    X = [(0, 0), (0, -1)]
-    Y = [(1, 0), (1, -1)]
-
-    # # Initialize class as `stationary_dag`
-    causal_effects = CausalEffects(graph, graph_type='stationary_dag', 
-                                X=X, Y=Y, S=None, 
-                                hidden_variables=None, 
-                                verbosity=1)
-
-    # print(data)
-    # # Optimal adjustment set (is used by default)
-    # # print(causal_effects.get_optimal_set())
-
-    # # # Fit causal effect model from observational data
-    causal_effects.fit_total_effect(
-        dataframe=dataframe, 
-        # mask_type='y',
-        estimator=LinearRegression(),
-        )
-
-    # # Fit causal effect model from observational data
-    # causal_effects.fit_bootstrap_of(
-    #     method='fit_total_effect',
-    #     method_args={'dataframe':dataframe,  
-    #     # mask_type='y',
-    #     'estimator':LinearRegression()
-    #     },
-    #     boot_samples=3,
-    #     boot_blocklength=1,
-    #     seed=5
-    #     )
-
-
-    # Predict effect of interventions do(X=0.), ..., do(X=1.) in one go
-    lenX = 4 # len(dataframe.vector_vars[X[0][0]])
-    dox_vals = np.linspace(0., 1., 3)
-    intervention_data = np.tile(dox_vals.reshape(len(dox_vals), 1), lenX)
-
-    intervention_data = np.array([[1., 0., 0., 0.]])
-
-    print(intervention_data)
-
-    pred_Y = causal_effects.predict_total_effect( 
-            intervention_data=intervention_data)
-    print(pred_Y, pred_Y.shape)
-
-
-
-
-
-    # # Predict effect of interventions do(X=0.), ..., do(X=1.) in one go
-    # # dox_vals = np.array([1.]) #np.linspace(0., 1., 1)
-    # intervention_data = np.tile(dox_vals.reshape(len(dox_vals), 1), len(X))
-    # conf = causal_effects.predict_bootstrap_of(
-    #     method='predict_total_effect',
-    #     method_args={'intervention_data':intervention_data})
-    # print(conf, conf.shape)
-
-
-
-    # # # Predict effect of interventions do(X=0.), ..., do(X=1.) in one go
-    # # dox_vals = np.array([1.]) #np.linspace(0., 1., 1)
-    # # intervention_data = dox_vals.reshape(len(dox_vals), len(X))
-    # # pred_Y = causal_effects.predict_total_effect( 
-    # #         intervention_data=intervention_data)
-    # # print(pred_Y)
-
-
-
-    # # Fit causal effect model from observational data
-    # causal_effects.fit_wright_effect(
-    #     dataframe=dataframe, 
-    #     # mask_type='y',
-    #     # estimator=LinearRegression(),
-    #     # data_transform=StandardScaler(),
-    #     )
-
-    # # # Predict effect of interventions do(X=0.), ..., do(X=1.) in one go
-    # dox_vals = np.linspace(0., 1., 5)
-    # intervention_data = dox_vals.reshape(len(dox_vals), len(X))
-    # pred_Y = causal_effects.predict_wright_effect( 
-    #         intervention_data=intervention_data)
-    # print(pred_Y)

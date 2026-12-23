@@ -1,11 +1,10 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Sagar Nagaraj Simha, Jakob Runge <jakob@jakob-runge.com>
+# Author: Sagar Nagaraj Simha, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
-from scipy import special, spatial
 import numpy as np
 
 from scipy.stats import chi2
@@ -13,7 +12,8 @@ from scipy.special import xlogy
 from scipy.stats.contingency import crosstab
 from scipy.stats.contingency import expected_freq
 from scipy.stats.contingency import margins
-from .independence_tests_base import CondIndTest
+from .independence_tests_base import (
+    CondIndTest, _information_criterion, _discrete_minus_two_loglik)
 
 class Gsquared(CondIndTest):
     r"""G-squared conditional independence test for categorical data.
@@ -63,7 +63,7 @@ class Gsquared(CondIndTest):
                  n_symbs=None,
                  **kwargs):
         
-        # Setup the member variables
+        # Set up the member variables
         self._measure = 'gsquared'
         self.n_symbs = n_symbs
         self.two_sided = False
@@ -85,6 +85,11 @@ class Gsquared(CondIndTest):
 
         xyz : array of ints
             XYZ identifier array of shape (dim,).
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
 
         Returns
         -------
@@ -122,10 +127,6 @@ class Gsquared(CondIndTest):
         # The following loop is over the z-subspace to sum over the G-squared
         # statistic and count empty entries to adjust the degrees of freedom.
 
-        # TODO: Can be further optimized to operate entirely on observed array
-        # without 'for', to operate only within slice of z. sparse=True can
-        # also optimize further.
-
         # For each permutation of z = (zn ... z1, z0). Example - (0...1,0,1)
         for zs in np.ndindex(observed_shape[:len(z_indices)]):
             observedYX = observed[zs]
@@ -136,7 +137,7 @@ class Gsquared(CondIndTest):
                 gsquare += 2 * np.sum(xlogy(observedYX, observedYX) 
                                       - xlogy(observedYX, expectedYX))
 
-                # Check how many rows and columns are all-zeros. i.e. how may
+                # Check how many rows and columns are all-zeros. i.e. how many
                 # marginals are zero in expected-frq
                 nzero_rows = np.sum(~expectedYX.any(axis=1)) 
                 nzero_cols = np.sum(~expectedYX.any(axis=0))
@@ -147,14 +148,28 @@ class Gsquared(CondIndTest):
                 cardYX = observedYX.shape
                 dof += ((cardYX[0] - 1 - nzero_rows) * (cardYX[1] - 1 - nzero_cols))
 
-        # dof cannot be lesser than 1
+        # dof cannot be less than 1
         dof = max(dof, 1)
         self._temp_dof = dof
         return gsquare
 
     def get_analytic_significance(self, value, T, dim, xyz):
         """Return the p_value of test statistic value 'value', according to a
-           chi-square distribution with 'dof' degrees of freedom."""
+           chi-square distribution with 'dof' degrees of freedom.
+
+        Parameters
+        ----------
+        value : float
+            Test statistic value.
+        T : int
+            Sample length (not used; the degrees of freedom are those computed
+            with the test statistic).
+        dim : int
+            Dimensionality, i.e., number of features (not used).
+        xyz : array of ints
+            XYZ identifier array of shape (dim,) (not used).
+
+        """
                       
         # Calculate the p_value
         p_value = chi2.sf(value, self._temp_dof)
@@ -162,29 +177,44 @@ class Gsquared(CondIndTest):
 
         return p_value
 
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns an information criterion of the discrete model of j.
 
-if __name__ == '__main__':
-    
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    import tigramite.data_processing as pp
-    import numpy as np
+        Fits the conditional distribution of the discrete variable j given
+        its parents by relative frequencies and returns -2 log-likelihood
+        plus the penalty of the criterion, with (r - 1) q parameters (r
+        symbols of j, q joint symbols of the parents). Used to optimise
+        pc_alpha.
 
-    seed=42
-    random_state = np.random.default_rng(seed=seed)
-    cmi = Gsquared()
+        Parameters
+        ----------
+        j : int
+            Index of target variable in data array.
 
-    T = 1000
-    dimz = 3
-    z = random_state.binomial(n=1, p=0.5, size=(T, dimz)).reshape(T, dimz)
-    x = np.empty(T).reshape(T, 1)
-    y = np.empty(T).reshape(T, 1)
-    for t in range(T):
-        val = z[t, 0].squeeze()
-        prob = 0.2+val*0.6
-        x[t] = random_state.choice([0,1], p=[prob, 1.-prob])
-        y[t] = random_state.choice([0,1, 2], p=[prob, (1.-prob)/2., (1.-prob)/2.])
+        parents : list
+            List of form [(0, -1), (3, -2), ...] containing parents.
 
-    print('start')
-    print(cmi.run_test_raw(x, y, z=None))
-    print(cmi.run_test_raw(x, y, z=z))
+        tau_max : int, optional (default: 0)
+            Maximum time lag. This may be used to make sure that estimates for
+            different lags in X, Z, all have the same sample size.
+
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
+
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
+
+        Returns
+        -------
+        score : float
+            Model score (lower is better).
+        """
+        array, xyz, _ = self._get_model_selection_array(j, parents, tau_max,
+                                                        cut_off)
+        T = array.shape[1]
+        y = array[np.where(xyz == 1)[0][0]]
+        z = array[xyz == 2].T
+        minus_two_loglik, n_params = _discrete_minus_two_loglik(
+            y, z, self.n_symbs)
+        return _information_criterion(minus_two_loglik, n_params, T, criterion)

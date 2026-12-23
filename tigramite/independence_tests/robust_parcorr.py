@@ -1,16 +1,16 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
 from scipy import stats
 import numpy as np
-import sys
-import warnings
 
-from .independence_tests_base import CondIndTest
+from .parcorr import ParCorr
+from .independence_tests_base import (
+    CondIndTest, _information_criterion)
 
 class RobustParCorr(CondIndTest):
     r"""Robust partial correlation test based on non-paranormal models.
@@ -84,11 +84,11 @@ class RobustParCorr(CondIndTest):
 
     def trafo2normal(self, x, thres=0.00001):
         """Transforms input array to standard normal marginals.
-        
-        For that, the code first transforms to uniform :math:`[0,1]` marginals
-        using the empirical distribution function, and then transforms to
-        normal marginals by applying the quantile function of a standard
-        normal. Assumes x.shape = (dim, T)
+
+        Each row is replaced by its normal scores: the ranks are divided by
+        the number of samples plus one and passed to the quantile function
+        of a standard normal. Tied values get the same score (average
+        rank). Assumes x.shape = (dim, T).
 
         Parameters
         ----------
@@ -96,10 +96,10 @@ class RobustParCorr(CondIndTest):
             Input array.
 
         thres : float
-            Small number between 0 and 1; after transformation to the uniform
-            scale, all values that are too close to zero are replaced by thres,
-            similarly, all values that are too close to one, are replaced by
-            1-thres. This avoids NaNs.
+            No longer used. (The ranks were divided by the number of
+            samples, and the resulting value of one for the largest sample
+            was replaced by 1 - thres, which made the largest sample of
+            every variable an outlier at 4.27.)
 
         Returns
         -------
@@ -108,94 +108,26 @@ class RobustParCorr(CondIndTest):
         """
 
         def trafo(xi):
-            xisorted = np.sort(xi)
-            yi = np.linspace(1. / len(xi), 1, len(xi))
-            return np.interp(xi, xisorted, yi)
+            return stats.norm.ppf(stats.rankdata(xi) / (len(xi) + 1.))
 
         if np.ndim(x) == 1:
-            u = trafo(x)
-            u[u==0.] = thres
-            u[u==1.] = 1. - thres
-            normal = stats.norm.ppf(u)
+            normal = trafo(x)
         else:
             normal = np.empty(x.shape)
             for i in range(x.shape[0]):
-                uniform = trafo(x[i])
-        
-                uniform[uniform==0.] = thres
-                uniform[uniform==1.] = 1. - thres
-                normal[i] = stats.norm.ppf(uniform)
+                normal[i] = trafo(x[i])
 
         return normal
 
-    def _get_single_residuals(self, array, target_var,
-                              standardize=True,
-                              return_means=False):
-        """Returns residuals of linear multiple regression.
-
-        Performs a OLS regression of the variable indexed by target_var on the
-        conditions Z. Here array is assumed to contain X and Y as the first two
-        rows with the remaining rows (if present) containing the conditions Z.
-        Optionally returns the estimated regression line.
-
-        Parameters
-        ----------
-        array : array-like
-            data array with X, Y, Z in rows and observations in columns
-
-        target_var : {0, 1}
-            Variable to regress out conditions from.
-
-        standardize : bool, optional (default: True)
-            Whether to standardize the array beforehand. Must be used for
-            partial correlation.
-
-        return_means : bool, optional (default: False)
-            Whether to return the estimated regression line.
-
-        Returns
-        -------
-        resid [, mean] : array-like
-            The residual of the regression and optionally the estimated line.
-        """
-
-        dim, T = array.shape
-        dim_z = dim - 2
-
-        # Standardize
-        if standardize:
-            array -= array.mean(axis=1).reshape(dim, 1)
-            std = array.std(axis=1)
-            for i in range(dim):
-                if std[i] != 0.:
-                    array[i] /= std[i]
-            if np.any(std == 0.) and self.verbosity > 0:
-                warnings.warn("Possibly constant array!")
-            # array /= array.std(axis=1).reshape(dim, 1)
-            # if np.isnan(array).sum() != 0:
-            #     raise ValueError("nans after standardizing, "
-            #                      "possibly constant array!")
-
-        y = array[target_var, :]
-
-        if dim_z > 0:
-            z = array[2:, :].T.copy()
-            beta_hat = np.linalg.lstsq(z, y, rcond=None)[0]
-            mean = np.dot(z, beta_hat)
-            resid = y - mean
-        else:
-            resid = y
-            mean = None
-
-        if return_means:
-            return (resid, mean)
-        return resid
+    # The same regression and t-test as ParCorr (applied to the transformed
+    # data)
+    _get_single_residuals = ParCorr._get_single_residuals
 
     def get_dependence_measure(self, array, xyz, data_type=None):
         """Return partial correlation.
 
         Marginals are firstly transformed to standard normal scale. Dependence
-        Measure is then estimated as the Pearson correlation of the residuals
+        measure is then estimated as the Pearson correlation of the residuals
         of a linear OLS regression.
 
         Parameters
@@ -205,6 +137,11 @@ class RobustParCorr(CondIndTest):
 
         xyz : array of ints
             XYZ identifier array of shape (dim,).
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
 
         Returns
         -------
@@ -240,6 +177,15 @@ class RobustParCorr(CondIndTest):
         value : number
             Value of test statistic for unshuffled estimate.
 
+        return_null_dist : bool
+            Whether to additionally return the full null distribution along
+            with the p-value.
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
+
         Returns
         -------
         pval : float
@@ -271,82 +217,17 @@ class RobustParCorr(CondIndTest):
             return pval, null_dist
         return pval
 
-    def get_analytic_significance(self, value, T, dim, xyz):
-        """Returns analytic p-value from Student's t-test for the Pearson
-        correlation coefficient.
+    get_analytic_significance = ParCorr.get_analytic_significance
 
-        Assumes two-sided correlation. If the degrees of freedom are less than
-        1, numpy.nan is returned.
-
-        Parameters
-        ----------
-        value : float
-            Test statistic value.
-
-        T : int
-            Sample length
-
-        dim : int
-            Dimensionality, ie, number of features.
-
-        xyz : array of ints
-            XYZ identifier array of shape (dim,).
-
-        Returns
-        -------
-        pval : float or numpy.nan
-            P-value.
-        """
-        # Get the number of degrees of freedom
-        deg_f = T - dim
-
-        if deg_f < 1:
-            pval = np.nan
-        elif abs(abs(value) - 1.0) <= sys.float_info.min:
-            pval = 0.0
-        else:
-            trafo_val = value * np.sqrt(deg_f/(1. - value*value))
-            # Two sided significance level
-            pval = stats.t.sf(np.abs(trafo_val), deg_f) * 2
-
-        return pval
-
-    def get_analytic_confidence(self, value, df, conf_lev):
-        """Returns analytic confidence interval for correlation coefficient.
-
-        Based on Student's t-distribution.
-
-        Parameters
-        ----------
-        value : float
-            Test statistic value.
-
-        df : int
-            degrees of freedom of the test
-
-        conf_lev : float
-            Confidence interval, eg, 0.9
-
-        Returns
-        -------
-        (conf_lower, conf_upper) : Tuple of floats
-            Upper and lower confidence bound of confidence interval.
-        """
-        # Confidence interval is two-sided
-        c_int = (1. - (1. - conf_lev) / 2.)
-
-        value_tdist = value * np.sqrt(df) / np.sqrt(1. - value**2)
-        conf_lower = (stats.t.ppf(q=1. - c_int, df=df, loc=value_tdist)
-                      / np.sqrt(df + stats.t.ppf(q=1. - c_int, df=df,
-                                                 loc=value_tdist)**2))
-        conf_upper = (stats.t.ppf(q=c_int, df=df, loc=value_tdist)
-                      / np.sqrt(df + stats.t.ppf(q=c_int, df=df,
-                                                 loc=value_tdist)**2))
-        return (conf_lower, conf_upper)
+    # Fisher z interval as for ParCorr. It does not account for the
+    # estimation of the marginal transformations: for strong dependence and
+    # many conditions its coverage is below the nominal level
+    get_analytic_confidence = ParCorr.get_analytic_confidence
 
 
-    def get_model_selection_criterion(self, j, parents, tau_max=0, corrected_aic=False):
-        """Returns Akaike's Information criterion modulo constants.
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns an information criterion (BIC by default) modulo constants.
 
         First of all, each marginal is transformed to the standard normal
         scale. For this, each marginal is transformed to the uniform scale
@@ -370,10 +251,18 @@ class RobustParCorr(CondIndTest):
             Maximum time lag. This may be used to make sure that estimates for
             different lags in X, Z, all have the same sample size.
 
-        Returns:
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
+
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
+
+        Returns
+        -------
         score : float
             Model score.
         """
+
 
         Y = [(j, 0)]
         X = [(j, 0)]   # dummy variable here
@@ -383,6 +272,7 @@ class RobustParCorr(CondIndTest):
                                                     mask_type=self.mask_type,
                                                     return_cleaned_xyz=False,
                                                     do_checks=True,
+                                                    cut_off=cut_off,
                                                     verbosity=self.verbosity)
 
         dim, T = array.shape
@@ -395,9 +285,5 @@ class RobustParCorr(CondIndTest):
         rss = (y**2).sum()
         # Number of parameters
         p = dim - 1
-        # Get AIC
-        if corrected_aic:
-            score = T * np.log(rss) + 2. * p + (2.*p**2 + 2.*p)/(T - p - 1)
-        else:
-            score = T * np.log(rss) + 2. * p
+        score = _information_criterion(T * np.log(rss / T), p, T, criterion)
         return score

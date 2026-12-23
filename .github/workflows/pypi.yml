@@ -1,0 +1,81 @@
+name: PyPI
+
+# Build tigramite and upload it to PyPI when a GitHub release is published.
+#
+# - Only published releases trigger it (not pushes, tags alone or drafts);
+#   releases marked as pre-release are skipped. Versions uploaded by hand with
+#   scripts/release_on_pip.sh are not affected.
+# - The release tag must equal the version in setup.py (a leading "v" is
+#   allowed), otherwise nothing is uploaded.
+# - If the version is already on PyPI (e.g. uploaded by hand), the upload is
+#   skipped instead of failing.
+#
+# One-time setup, uses PyPI trusted publishing (no API token stored here):
+#   PyPI -> project tigramite -> Settings -> Publishing -> Add a new publisher:
+#   GitHub, owner "jakobrunge", repository "tigramite", workflow "pypi.yml",
+#   environment "pypi". On GitHub, the environment "pypi" is created on the
+#   first run (Settings -> Environments can add required reviewers).
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check distributions
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the release
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check that the tag matches the version in setup.py
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION=$(python -c "import re; print(re.search(r'version\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]', open('setup.py').read()).group(1))")
+          echo "setup.py version: $VERSION, release tag: $TAG"
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "::error::Release tag $TAG does not match setup.py version $VERSION"
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Store the distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tigramite/
+    permissions:
+      id-token: write   # trusted publishing
+    steps:
+      - name: Get the distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Upload
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

@@ -1,6 +1,6 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Author: Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -10,7 +10,69 @@ import numpy as np
 import sys
 import warnings
 
-from .independence_tests_base import CondIndTest
+from .independence_tests_base import CondIndTest, _information_criterion
+from tigramite._too_few_samples import (ill_conditioned_regression,
+                                         note_rounding)
+
+def _regression_residuals(array, y_rows, z_rows, standardize=True,
+                          verbosity=0, vector=False):
+    """Residuals of the OLS regression of the rows y_rows of array on the
+    rows z_rows (shared by ParCorr, RobustParCorr and ParCorrMult).
+
+    Parameters
+    ----------
+    array : array-like
+        Data array with variables in rows and observations in columns. It is
+        standardized in place if standardize is True.
+    y_rows : list of int
+        Rows to regress on the conditions.
+    z_rows : list of int
+        Rows of the conditions (may be empty).
+    standardize : bool, optional (default: True)
+        Whether to standardize all rows of array first.
+    verbosity : int, optional (default: 0)
+        Warn about constant rows if larger than 0.
+    vector : bool, optional (default: False)
+        For a single row in y_rows: regress it as a vector and return arrays
+        of shape (T,). This is the computation of ParCorr; the matrix form of
+        ParCorrMult can differ in the last digits for float32 data.
+
+    Returns
+    -------
+    resid, mean : arrays of shape (len(y_rows), T), or (T,) with vector;
+        mean is None without Z
+        Residuals and estimated regression line.
+    """
+    dim, T = array.shape
+    if array.dtype.kind != 'f':
+        # integer data cannot be standardized in place
+        array = array.astype('float64')
+    if standardize:
+        array -= array.mean(axis=1).reshape(dim, 1)
+        std = array.std(axis=1)
+        for i in range(dim):
+            if std[i] != 0.:
+                array[i] /= std[i]
+        if np.any(std == 0.) and verbosity > 0:
+            warnings.warn("Possibly constant array!")
+
+    if vector:
+        y = array[y_rows[0], :]
+    else:
+        y = array[y_rows, :].T.copy()
+    if len(z_rows) > 0:
+        z = array[z_rows, :].T.copy()
+        beta_hat, _, _, sing = np.linalg.lstsq(z, y, rcond=None)
+        mean = np.dot(z, beta_hat)
+        resid = y - mean
+        if ill_conditioned_regression(sing, y, beta_hat, resid, z.shape):
+            note_rounding()
+    else:
+        resid, mean = y, None
+    if vector:
+        return resid, mean
+    return resid.T.copy(), None if mean is None else mean.T.copy()
+
 
 class ParCorr(CondIndTest):
     r"""Partial correlation test.
@@ -35,7 +97,7 @@ class ParCorr(CondIndTest):
     For the ``significance='analytic'`` Student's-*t* distribution with
     :math:`T-D_Z-2` degrees of freedom is implemented.
 
-    Assumes one-dimensional X, Y.Use ParCorrMult for multivariate X, Y.
+    Assumes one-dimensional X, Y. Use ParCorrMult for multivariate X, Y.
 
 
     Parameters
@@ -63,7 +125,7 @@ class ParCorr(CondIndTest):
                               return_means=False):
         """Returns residuals of linear multiple regression.
 
-        Performs a OLS regression of the variable indexed by target_var on the
+        Performs an OLS regression of the variable indexed by target_var on the
         conditions Z. Here array is assumed to contain X and Y as the first two
         rows with the remaining rows (if present) containing the conditions Z.
         Optionally returns the estimated regression line.
@@ -88,35 +150,10 @@ class ParCorr(CondIndTest):
         resid [, mean] : array-like
             The residual of the regression and optionally the estimated line.
         """
-
-        dim, T = array.shape
-        dim_z = dim - 2
-
-        # Standardize
-        if standardize:
-            array -= array.mean(axis=1).reshape(dim, 1)
-            std = array.std(axis=1)
-            for i in range(dim):
-                if std[i] != 0.:
-                    array[i] /= std[i]
-            if np.any(std == 0.) and self.verbosity > 0:
-                warnings.warn("Possibly constant array!")
-            # array /= array.std(axis=1).reshape(dim, 1)
-            # if np.isnan(array).sum() != 0:
-            #     raise ValueError("nans after standardizing, "
-            #                      "possibly constant array!")
-
-        y = array[target_var, :]
-
-        if dim_z > 0:
-            z = array[2:, :].T.copy()
-            beta_hat = np.linalg.lstsq(z, y, rcond=None)[0]
-            mean = np.dot(z, beta_hat)
-            resid = y - mean
-        else:
-            resid = y
-            mean = None
-
+        dim = array.shape[0]
+        resid, mean = _regression_residuals(
+            array, [target_var], list(range(2, dim)),
+            standardize=standardize, verbosity=self.verbosity, vector=True)
         if return_means:
             return (resid, mean)
         return resid
@@ -135,6 +172,11 @@ class ParCorr(CondIndTest):
         xyz : array of ints
             XYZ identifier array of shape (dim,).
 
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
+
         Returns
         -------
         val : float
@@ -143,6 +185,10 @@ class ParCorr(CondIndTest):
 
         x_vals = self._get_single_residuals(array, target_var=0)
         y_vals = self._get_single_residuals(array, target_var=1)
+        if not (np.isfinite(x_vals).all() and np.isfinite(y_vals).all()):
+            # Infinite values in the data (warning TG102). Newer SciPy
+            # versions return nan here, older ones raise an error.
+            return np.nan
         val, _ = stats.pearsonr(x_vals, y_vals)
         return val
 
@@ -163,6 +209,15 @@ class ParCorr(CondIndTest):
 
         value : number
             Value of test statistic for unshuffled estimate.
+
+        return_null_dist : bool
+            Whether to additionally return the full null distribution along
+            with the p-value.
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
 
         Returns
         -------
@@ -235,7 +290,11 @@ class ParCorr(CondIndTest):
     def get_analytic_confidence(self, value, df, conf_lev):
         """Returns analytic confidence interval for correlation coefficient.
 
-        Based on Student's t-distribution.
+        Based on the Fisher z-transformation: the inverse hyperbolic tangent
+        of the (partial) correlation is approximately normally distributed
+        around that of the true value with standard deviation
+        1/sqrt(df - 1), where df = T - dim are the degrees of freedom of the
+        test (df - 1 = T - k - 3 for k conditions).
 
         Parameters
         ----------
@@ -253,25 +312,30 @@ class ParCorr(CondIndTest):
         (conf_lower, conf_upper) : Tuple of floats
             Upper and lower confidence bound of confidence interval.
         """
+        # Too few samples for an interval
+        if df <= 1:
+            return (-1., 1.)
+
         # Confidence interval is two-sided
         c_int = (1. - (1. - conf_lev) / 2.)
 
-        value_tdist = value * np.sqrt(df) / np.sqrt(1. - value**2)
-        conf_lower = (stats.t.ppf(q=1. - c_int, df=df, loc=value_tdist)
-                      / np.sqrt(df + stats.t.ppf(q=1. - c_int, df=df,
-                                                 loc=value_tdist)**2))
-        conf_upper = (stats.t.ppf(q=c_int, df=df, loc=value_tdist)
-                      / np.sqrt(df + stats.t.ppf(q=c_int, df=df,
-                                                 loc=value_tdist)**2))
+        with np.errstate(divide='ignore'):
+            value_z = np.arctanh(np.clip(value, -1., 1.))
+        half_width = stats.norm.ppf(c_int) / np.sqrt(df - 1.)
+        conf_lower = np.tanh(value_z - half_width)
+        conf_upper = np.tanh(value_z + half_width)
         return (conf_lower, conf_upper)
 
 
-    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='aic'):
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
         """Returns model selection criterion modulo constants.
 
         Fits a linear model of the parents to variable j and returns the
-        score. Here used to determine optimal hyperparameters in PCMCI, 
-        in particular the pc_alpha value.
+        information criterion T log(RSS/T) + penalty (lower is better). Used to
+        optimise pc_alpha: BIC (default) when choosing pc_alpha of PCMCI+,
+        J-PCMCI+ and the PC algorithm, AIC in the condition selection (PC1)
+        of PCMCI.
 
         Parameters
         ----------
@@ -285,10 +349,14 @@ class ParCorr(CondIndTest):
             Maximum time lag. This may be used to make sure that estimates for
             different lags in X, Z, all have the same sample size.
 
-        criterion : string
-            Scoring criterion among AIC, BIC, or corrected AIC.
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
 
-        Returns:
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
+
+        Returns
+        -------
         score : float
             Model score.
         """
@@ -301,6 +369,7 @@ class ParCorr(CondIndTest):
                                                     mask_type=self.mask_type,
                                                     return_cleaned_xyz=False,
                                                     do_checks=True,
+                                                    cut_off=cut_off,
                                                     verbosity=self.verbosity)
 
         dim, T = array.shape
@@ -311,14 +380,7 @@ class ParCorr(CondIndTest):
         # Number of parameters dim includes dummy x, therefore -1 which includes de-meaning 
         p = dim - 1
 
-        # Get AIC
-        if criterion == 'corrected_aic':
-            score = T * np.log(rss) + 2. * p + (2.*p**2 + 2.*p)/(T - p - 1)
-        elif criterion == 'bic':
-            score = T * np.log(rss / float(T)) + p * np.log(T)  # BIC = n*log(residual sum of squares/n) + K*log(n)
-        elif criterion == 'aic':
-            score = T * np.log(rss) + 2. * p
-        else:
-            raise ValueError("Unknown scoring criterion.")
-
-        return score
+        # -2 log-likelihood of the Gaussian linear model is T log(RSS/T) up
+        # to a constant per sample. Dividing by T matters if the sample size
+        # differs between parent sets (missing values, masks).
+        return _information_criterion(T * np.log(rss / T), p, T, criterion)

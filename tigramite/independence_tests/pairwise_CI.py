@@ -1,17 +1,16 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Jakob Runge <jakob@jakob-runge.com>
+# Authors: Tom Hochsprung, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
-from scipy import stats
 import numpy as np
-import sys
-import warnings
 
 from tigramite.independence_tests.independence_tests_base import CondIndTest
 from tigramite.independence_tests.parcorr import ParCorr
+from tigramite.independence_tests.independence_tests_base import (
+    _call_model_selection_criterion)
 
 class PairwiseMultCI(CondIndTest):
     r""" Multivariate CI-test that aggregates univariate tests
@@ -28,8 +27,8 @@ class PairwiseMultCI(CondIndTest):
       are then aggregated.
 
     The main reasoning behind this two-step procedure is that the conditional independence tests in the second step
-    have larger effect sizes. One can show, that in cases where the within-:math:`X` or within-:math:`Y` dependence
-    is large, this method outperforms naive pairwise independence testing (i.e., without having the sets :math:`S_{ij}`)
+    have larger effect sizes. One can show that in cases where the within-:math:`X` or within-:math:`Y` dependence
+    is large, this method outperforms naive pairwise independence testing (i.e., without having the sets :math:`S_{ij}`).
 
     For the details, we refer to:
 
@@ -39,33 +38,31 @@ class PairwiseMultCI(CondIndTest):
     Parameters
     ----------
 
-    learn_augmented_cond_sets: boolean
-       Boolean on whether PairwiseMultCI should be executed with a pre step that learns conditional independencies
-       and then augments conditioning sets.
+    learn_augmented_cond_sets: boolean (default: False)
+        Boolean on whether PairwiseMultCI should be executed with a pre step that learns conditional independencies
+        and then augments conditioning sets.
         That is explained in the tutorial or the above mentioned paper in more detail.
         False indicates that conditioning sets should not be increased
 
-    alpha_pre: float
+    alpha_pre: float (default: 0.5)
         Significance level for the first step of the algorithm.
         If cond_ind_test is instantiated with significance = "fixed_thres",
         then the value of alpha_pre is not used, and can, for example, be set to None
 
-    pre_step_sample_fraction: float
-        Relative size for the first part of the sample
-        (abbreviation for "size block one")
+    pre_step_sample_fraction: float (default: 0.2)
+        Relative size for the first part of the sample.
 
-    cond_ind_test: conditional independence test object
+    cond_ind_test: conditional independence test object (default: None)
         This can be ParCorr or other classes from
-        ``tigramite.independence_tests`` or an external test passed as a
-        callable. This test can be based on the class
-        tigramite.independence_tests.CondIndTest.
+        ``tigramite.independence_tests``. This test can be based on the class
+        tigramite.independence_tests.CondIndTest. If None, ParCorr() is used.
 
-    fixed_thres_pre: In case cond_ind_test or self is instantiated with significance
+    fixed_thres_pre: float (default: None)
+        In case cond_ind_test or self is instantiated with significance
         = "fixed_thres" (at least one such setting suffices), the pre_step works with a threshold instead of significance
         level
 
-
-    **kwargs :
+    \*\*kwargs :
         Arguments passed on to Parent class CondIndTest.
     """
 
@@ -77,8 +74,11 @@ class PairwiseMultCI(CondIndTest):
         """
         return self._measure
 
-    def __init__(self, learn_augmented_cond_sets = False, cond_ind_test = ParCorr(), alpha_pre = 0.5, pre_step_sample_fraction = 0.2, fixed_thres_pre = None, **kwargs):
+    def __init__(self, learn_augmented_cond_sets = False, cond_ind_test = None, alpha_pre = 0.5, pre_step_sample_fraction = 0.2, fixed_thres_pre = None, **kwargs):
         self._measure = 'pairwise_CI'
+        # A new test object for every instance (its settings are modified below)
+        if cond_ind_test is None:
+            cond_ind_test = ParCorr()
         self.cond_ind_test = cond_ind_test
         self.alpha_pre = alpha_pre
         self.pre_step_sample_fraction = pre_step_sample_fraction
@@ -89,7 +89,7 @@ class PairwiseMultCI(CondIndTest):
 
 
     def calculate_dep_measure_and_significance(self, array, xyz, data_type = None, ci_test_thres = None):
-        """Return aggregated p-value of all univariate independence tests.
+        """Return aggregated test statistic and p-value of all univariate independence tests.
 
         First, learns conditional independencies, uses these conditional independencies to have new conditional
         independence tests with larger effect sizes.
@@ -107,11 +107,16 @@ class PairwiseMultCI(CondIndTest):
             to indicate whether variables are discrete (=1) or
             continuous (=0).
 
+        ci_test_thres : float, optional (default: None)
+            Not used.
+
 
         Returns
         -------
-        pval : float
-            an aggregated p-value of all univariate tests.
+        val, pval : float, float or None
+            The univariate test statistic of maximum absolute value, and the
+            Bonferroni-aggregated p-value of all univariate tests (None if
+            significance = "fixed_thres").
         """
 
         fixed_thres_bool = False
@@ -126,8 +131,10 @@ class PairwiseMultCI(CondIndTest):
             raise ValueError("If significance == 'fixed_thres', fixed_thres_pre for the"
                              " pre-step needs to be defined in initializing PairwiseMultCI.")
 
+        # Local copy: the attribute itself must not change between calls
+        pre_step_sample_fraction = self.pre_step_sample_fraction
         if self.learn_augmented_cond_sets == False:
-            self.pre_step_sample_fraction = 0
+            pre_step_sample_fraction = 0
 
         x_indices = np.where(xyz == 0)[0]
         y_indices = np.where(xyz == 1)[0]
@@ -136,13 +143,13 @@ class PairwiseMultCI(CondIndTest):
         dim_x = x_indices.shape[0]
         dim_y = y_indices.shape[0]
         # what if unconditional test ...
-        dim_z = z_indices.shape[0]
         T = array.shape[1]
-        size_first_block = np.floor(self.pre_step_sample_fraction * T)
-        size_first_block = size_first_block.astype(int)
+        size_first_block = int(np.floor(pre_step_sample_fraction * T))
 
         if size_first_block < 10:
-            self.pre_step_sample_fraction = 0
+            # Too few samples for the pre-step: use all samples in step 2
+            pre_step_sample_fraction = 0
+            size_first_block = 0
 
 
         # split the sample
@@ -184,7 +191,7 @@ class PairwiseMultCI(CondIndTest):
             z_type_s2 = None
 
         ## Step 1: estimate conditional independencies
-        if self.pre_step_sample_fraction > 0:
+        if pre_step_sample_fraction > 0:
             if fixed_thres_bool == False:
                 p_vals_pre = np.zeros((dim_x, dim_y))
             else:
@@ -209,15 +216,13 @@ class PairwiseMultCI(CondIndTest):
             if fixed_thres_bool == False:
                 indep_set = np.where(p_vals_pre > self.alpha_pre)
             else:
-                indep_set = np.where(np.abs(vals_pre) >= self.fixed_thres_pre)
+                indep_set = np.where(np.abs(vals_pre) < self.fixed_thres_pre)
         else:
             indep_set = np.where(np.zeros((dim_x, dim_y)) > np.zeros((dim_x, dim_y)))
 
         # Step 2: test conditional independencies with increased effect sizes
         if self.cond_ind_test.significance != "fixed_thres":
             p_vals_main = np.zeros((dim_x, dim_y))
-        else:
-            dependent_main = np.zeros((dim_x, dim_y))
         test_stats_main = np.zeros((dim_x, dim_y))
 
         for j in np.arange(0, dim_x):
@@ -234,10 +239,13 @@ class PairwiseMultCI(CondIndTest):
                 lix = indicesX.shape[0]
                 liy = indicesY.shape[0]
 
+                # z_type of this test (z_type_s2 itself must not change)
+                z_type_test = z_type_s2
                 if lix + liy > 0:
                     if (lix > liy):
                         if x_type_s2 is not None:
-                            z_type = np.hstack((z_type_s2, x_type_s2[:, indicesX]))
+                            z_type_test = (x_type_s2[:, indicesX] if z_type_s2 is None
+                                           else np.hstack((z_type_s2, x_type_s2[:, indicesX])))
                         if fixed_thres_bool == False:
                             test_result = self.cond_ind_test.run_test_raw(x_s2[j].reshape(T - size_first_block, 1),
                                                         y_s2[jj].reshape(T - size_first_block, 1),
@@ -245,7 +253,7 @@ class PairwiseMultCI(CondIndTest):
                                                                     x_s2[indicesX].T)),
                                                         x_type = x_type_s2,
                                                         y_type = y_type_s2,
-                                                        z_type = z_type_s2)
+                                                        z_type = z_type_test)
                         else:
                             test_result = self.cond_ind_test.run_test_raw(x_s2[j].reshape(T - size_first_block, 1),
                                                         y_s2[jj].reshape(T - size_first_block, 1),
@@ -253,11 +261,12 @@ class PairwiseMultCI(CondIndTest):
                                                                     x_s2[indicesX].T)),
                                                         x_type = x_type_s2,
                                                         y_type = y_type_s2,
-                                                        z_type = z_type_s2,
+                                                        z_type = z_type_test,
                                                         alpha_or_thres=999.) # just a dummy
                     elif (lix <= liy):
                         if y_type_s2 is not None:
-                            z_type_s2 = np.hstack((z_type_s2, y_type_s2[:, indicesY]))
+                            z_type_test = (y_type_s2[:, indicesY] if z_type_s2 is None
+                                           else np.hstack((z_type_s2, y_type_s2[:, indicesY])))
                         if fixed_thres_bool == False:
                             test_result = self.cond_ind_test.run_test_raw(x_s2[j].reshape(T - size_first_block, 1),
                                                         y_s2[jj].reshape(T - size_first_block, 1),
@@ -265,7 +274,7 @@ class PairwiseMultCI(CondIndTest):
                                                                     y_s2[indicesY].T)),
                                                         x_type = x_type_s2,
                                                         y_type = y_type_s2,
-                                                        z_type = z_type_s2)
+                                                        z_type = z_type_test)
                         else:
                             test_result = self.cond_ind_test.run_test_raw(x_s2[j].reshape(T - size_first_block, 1),
                                                         y_s2[jj].reshape(T - size_first_block, 1),
@@ -273,7 +282,7 @@ class PairwiseMultCI(CondIndTest):
                                                                     y_s2[indicesY].T)),
                                                         x_type = x_type_s2,
                                                         y_type = y_type_s2,
-                                                        z_type = z_type_s2,
+                                                        z_type = z_type_test,
                                                         alpha_or_thres=999.) # just a dummy
 
                 else:
@@ -283,7 +292,7 @@ class PairwiseMultCI(CondIndTest):
                                                                       z_s2.T,
                                                                       x_type = x_type_s2,
                                                                       y_type = y_type_s2,
-                                                                      z_type = z_type_s2)
+                                                                      z_type = z_type_test)
 
                     else:
                         test_result = self.cond_ind_test.run_test_raw(x_s2[j].reshape(T - size_first_block, 1),
@@ -291,7 +300,7 @@ class PairwiseMultCI(CondIndTest):
                                                                       z_s2.T,
                                                                       x_type = x_type_s2,
                                                                       y_type = y_type_s2,
-                                                                      z_type = z_type_s2,
+                                                                      z_type = z_type_test,
                                                                       alpha_or_thres=999.) # just a dummy
                 
                 test_stats_main[j, jj] = test_result[0]
@@ -322,62 +331,57 @@ class PairwiseMultCI(CondIndTest):
 
         return self.signif
 
-if __name__ == '__main__':
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns the model selection score of cond_ind_test, summed over
+        the components of j.
 
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    import tigramite.data_processing as pp
-    import numpy as np
-    from tigramite.independence_tests.robust_parcorr import RobustParCorr
-    from tigramite.independence_tests.cmiknn import CMIknn
-    alpha = 0.05
-    #np.random.seed(seed = 123)
-    ci = PairwiseMultCI(cond_ind_test = RobustParCorr())
-    ci2 = RobustParCorr()
-    T = 100
+        The components of the (possibly vector-valued) variable j and of its
+        parents are lag-aligned as in the test; each component of j is then
+        scored by ``cond_ind_test.get_model_selection_criterion`` on these
+        aligned samples, with all parent components as parents.
 
-    z1 = np.random.normal(0, 1, T).reshape(T, 1)
-    z2 = np.random.normal(0, 1, T).reshape(T, 1)
-    z3 = np.random.normal(0, 1, T).reshape(T, 1)
-    z4 = np.random.normal(0, 1, T).reshape(T, 1)
-    z5 = np.random.normal(0, 1, T).reshape(T, 1)
-    z6 = np.random.normal(0, 1, T).reshape(T, 1)
-    x = np.random.normal(0, 1, T).reshape(T, 1) + z1 + z2
-    y = np.random.normal(0, 1, T).reshape(T, 1) + z1 + z2
+        Parameters
+        ----------
+        j : int
+            Index of target variable in data array.
 
-    #print(x)
-    #print(np.hstack((z1, z2, z3, z4, z5, z6)))
-    print("start")
-    print(ci.run_test_raw(x, y, np.hstack((z1, z2, z3, z4, z5, z6))))
-    print(ci2.run_test_raw(x, y, np.hstack((z1, z2, z3, z4, z5, z6))))
-    print("end")
+        parents : list
+            List of form [(0, -1), (3, -2), ...] containing parents.
 
-    #ci = PairwiseMultCI(cond_ind_test=RobustParCorr(significance = "fixed_thres"), fixed_thres_pre = 0.3, learn_augmented_cond_sets= True)
-    # ci = PairwiseMultCI(cond_ind_test=ParCorr(significance="fixed_thres"))
-    # ci = PairwiseMultCI(cond_ind_test=ParCorr(significance="analytic"))
-    T = 100
-    reals = 1
-    rate = np.zeros(reals)
-    #np.random.seed(1203)
-    '''
-    for t in range(reals):
-        # continuous example
-        x1 = np.random.normal(0, 1, T).reshape(T, 1)
-        x2 = np.random.normal(0, 1, T).reshape(T, 1)
-        y1 = np.random.normal(0, 1, T).reshape(T, 1)
-        y2 = y1 + 0.3 * np.random.normal(0, 1, T).reshape(T, 1)
-        z = np.random.normal(0, 1, T).reshape(T, 1)
-        # discrete example
-        #x = np.random.binomial(n=10, p=0.5, size=T).reshape(T, 1)
-        #y1 = np.random.binomial(n=10, p=0.5, size=T).reshape(T, 1)
-        #y2 = np.random.binomial(n=10, p=0.5, size=T).reshape(T, 1) +  x + y1
-        # z = np.random.binomial(n=10, p=0.5, size=T).reshape(T, 1)
+        tau_max : int, optional (default: 0)
+            Maximum time lag. This may be used to make sure that estimates for
+            different lags in X, Z, all have the same sample size.
 
-        test_stat, pval, dependent = ci.run_test_raw(x = np.hstack((x1,x2)), y = np.hstack((y1,y2)), z = z, alpha_or_thres=0.9)#, alpha_or_thres=0.9)#, z = z, alpha_pre = 0.5, pre_step_sample_fraction = 0.2, cond_ind_test = base_ci)# , x_type = np.ones((T, 1)), y_type = np.ones((T, 2)) , z_type = np.zeros((T, 1)))
-        print(dependent)
-        if (pval <= alpha):
-            rate[t] = 1
-        print("test_stat ", test_stat)
-        print("pval ", pval)
-    print(np.mean(rate))
-'''
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Passed to the model selection of cond_ind_test.
+
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
+
+        Returns
+        -------
+        score : float
+            Model score (lower is better).
+        """
+        from tigramite.data_processing import DataFrame
+
+        array, xyz, type_array = self._get_model_selection_array(
+            j, parents, tau_max, cut_off)
+        y_rows = np.where(xyz == 1)[0]
+        z_rows = np.where(xyz == 2)[0]
+        inner = self.cond_ind_test
+        previous_dataframe = getattr(inner, 'dataframe', None)
+        score = 0.
+        try:
+            for iy in y_rows:
+                rows = np.concatenate(([iy], z_rows))
+                data_type = None if type_array is None else type_array[rows].T
+                inner.set_dataframe(DataFrame(array[rows].T,
+                                              data_type=data_type))
+                score += _call_model_selection_criterion(
+                    inner, 0, [(k, 0) for k in range(1, len(rows))], 0,
+                    criterion=criterion, cut_off=cut_off)
+        finally:
+            inner.dataframe = previous_dataframe
+        return score

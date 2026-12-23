@@ -43,23 +43,30 @@ def is_legal(v):
 
 def polyinterp(points, x_min_bound=None, x_max_bound=None, plot=False):
     """
-    Gives the minimizer and minimum of the interpolating polynomial over given points
+    Gives the minimizer of the interpolating polynomial over given points
     based on function and derivative information. Defaults to bisection if no critical
     points are valid.
     Based on polyinterp.m Matlab function in minFunc by Mark Schmidt with some slight
     modifications.
     Implemented by: Hao-Jun Michael Shi and Dheevatsa Mudigere
     Last edited 12/6/18.
-    Inputs:
-        points (nparray): two-dimensional array with each point of form [x f g]
-        x_min_bound (float): minimum value that brackets minimum (default: minimum of points)
-        x_max_bound (float): maximum value that brackets minimum (default: maximum of points)
-        plot (bool): plot interpolating polynomial
-    Outputs:
-        x_sol (float): minimizer of interpolating polynomial
-        F_min (float): minimum of interpolating polynomial
-    Note:
-      . Set f or g to np.nan if they are unknown
+
+    Parameters
+    ----------
+    points : ndarray
+        Two-dimensional array with each point of form [x f g]. Set f or g to
+        np.nan if they are unknown.
+    x_min_bound : float, optional (default: None)
+        Minimum value that brackets minimum (default: minimum of points).
+    x_max_bound : float, optional (default: None)
+        Maximum value that brackets minimum (default: maximum of points).
+    plot : bool, optional (default: False)
+        Plot interpolating polynomial.
+
+    Returns
+    -------
+    x_sol : float
+        Minimizer of interpolating polynomial.
     """
     no_points = points.shape[0]
     order = np.sum(1 - np.isnan(points[:, 1:3]).astype("int")) - 1
@@ -137,7 +144,7 @@ def polyinterp(points, x_min_bound=None, x_max_bound=None, plot=False):
         # check if system is solvable
         if A.shape[0] != A.shape[1] or np.linalg.matrix_rank(A) != A.shape[0]:
             x_sol = (x_min_bound + x_max_bound) / 2
-            f_min = np.Inf
+            f_min = np.inf
         else:
             # solve linear system for interpolating polynomial
             coeff = np.linalg.solve(A, b)
@@ -155,7 +162,7 @@ def polyinterp(points, x_min_bound=None, x_max_bound=None, plot=False):
                 crit_pts = np.append(crit_pts, roots)
 
             # test critical points
-            f_min = np.Inf
+            f_min = np.inf
             x_sol = (x_min_bound + x_max_bound) / 2  # defaults to bisection
             for crit_pt in crit_pts:
                 if np.isreal(crit_pt) and crit_pt >= x_min_bound and crit_pt <= x_max_bound:
@@ -315,8 +322,8 @@ class LBFGS(Optimizer):
         history_size = group["history_size"]
 
         state = self.state["global_state"]
-        old_dirs = state.get("old_dirs")  # change in gradients
-        old_stps = state.get("old_stps")  # change in iterates
+        old_dirs = state.get("old_dirs")  # change in iterates
+        old_stps = state.get("old_stps")  # change in gradients
         H_diag = state.get("H_diag")
 
         # compute the product of the inverse Hessian approximation and the gradient
@@ -348,11 +355,16 @@ class LBFGS(Optimizer):
     def curvature_update(self, flat_grad, eps=1e-2, damping=False):
         """
         Performs curvature update.
-        Inputs:
-            flat_grad (tensor): 1-D tensor of flattened gradient for computing
-                gradient difference with previously stored gradient
-            eps (float): constant for curvature pair rejection or damping (default: 1e-2)
-            damping (bool): flag for using Powell damping (default: False)
+
+        Parameters
+        ----------
+        flat_grad : tensor
+            1-D tensor of flattened gradient for computing gradient difference
+            with previously stored gradient.
+        eps : float, optional (default: 1e-2)
+            Constant for curvature pair rejection or damping.
+        damping : bool, optional (default: False)
+            Flag for using Powell damping.
         """
 
         assert len(self.param_groups) == 1

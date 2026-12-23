@@ -1,6 +1,6 @@
 """Tigramite causal discovery for time series."""
 
-# Authors: Martin Rabel, Jakob Runge <jakob@jakob-runge.com>
+# Authors: Martin Rabel, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -11,7 +11,7 @@ from tigramite.causal_effects import CausalEffects
 
 
 class VariableDescription:
-    r"""Variable descrption (base-class)
+    r"""Variable description (base-class)
 
     Used for mixed variable fitting and mediation, see Mediation-tutorial.
 
@@ -272,20 +272,28 @@ class Environment:
         self._ForceReset()
 
     def ResetWithNewSeed(self, new_seed, N=None):
-        """Reset with a new random-seed."""
+        """Reset with a new random-seed.
+
+        Parameters
+        ----------
+        new_seed : int
+            Seed of the new random number generator.
+        N : int, optional (default: None)
+            New number of samples. If None, the current number is kept.
+        """
         self.rng = np.random.default_rng(new_seed)
         self._ForceReset(N)
 
     def Reset(self, N=None):
         """Reset with a random new random-seed."""
         if not self.can_reset:
-            raise Exception("Cannot reset a fixed-seed environment, use seed=None or factory/lambda instead for"
+            raise Exception("Cannot reset a fixed-seed environment, use seed=None or factory/lambda instead for "
                             "ensemble-creation.")
         self._ForceReset(N)
         return self
 
     def _ForceReset(self, N=None):
-        """[internal] Enfore a reset."""
+        """[internal] Enforce a reset."""
         if N is not None:
             self.N = N
         for var, _noise in self.exogenous_noise.items():
@@ -386,7 +394,7 @@ class Model:
     def GetGroundtruthLinks(self):
         """Get the causal links to parents (ground-truth).
 
-        Does not validate faithfullness.
+        Does not validate faithfulness.
 
         Returns
         -------
@@ -409,7 +417,7 @@ class Model:
     def GetGroundtruthLinksRaw(self):
         """Get unformatted causal links to parents (ground-truth).
 
-        Does not validate faithfullness.
+        Does not validate faithfulness.
 
         Returns
         -------
@@ -477,7 +485,7 @@ class Model:
     def _GenerateAsTimeseries(self, environment, partial_data=None):
         """[INTERNAL] Generate time-series data.
 
-        Generation of time-series data cannot be parallelized of efficiently dispatched to native code.
+        Generation of time-series data cannot be parallelized or efficiently dispatched to native code.
         """
         data = environment.GetNoise()
         vars = []
@@ -496,7 +504,7 @@ class Model:
         return data
 
     def Intervene(self, changes):
-        """Get and intervened model.
+        """Get an intervened model.
 
         Parameters
         ----------
@@ -509,14 +517,14 @@ class Model:
         intervened model : Model
             The intervened model.
         """
-        # Return a model, that describes the intervened system
+        # Return a model that describes the intervened system
 
         new_sem = self.SEM.copy()
         for var, eq in changes.items():
             if callable(eq):
                 new_sem[var] = eq  # intervene by function
             else:
-                new_sem[var] = lambda data: eq  # return a constant
+                new_sem[var] = lambda data, eq=eq: eq  # return a constant (bind eq now)
         return Model(new_sem)
 
 
@@ -545,7 +553,7 @@ class World:
 
         Returns
         -------
-        observables : dictonary< VariableDescription, np.array( environment.N ) >
+        observables : dictionary< VariableDescription, np.array( environment.N ) >
             The samples for each observable variable.
         """
         obs = {}
@@ -566,7 +574,7 @@ class CounterfactualWorld(World):
         The environment with exogenous noise samples.
     base-model : Model
         The base-model to generate data from in the end.
-        Call TakeVariablesFromWorld overwrite some variables with values from another 'world',
+        Call TakeVariablesFromWorld to overwrite some variables with values from another 'world',
         then call Compute.
     """
 
@@ -582,7 +590,7 @@ class CounterfactualWorld(World):
         world : World
             Take samples from here.
         vars : VariableDescription or *iterable* <VariableDescription>
-            One (or a iterable of many) variable to overwrite.
+            One (or an iterable of many) variable to overwrite.
         """
         if world.environment != self.environment:
             raise Exception("Counterfactual Worlds must share exogenous noise terms.")
@@ -661,7 +669,19 @@ class CounterfactualTimeseries:
 
 
 def Ensemble(shared_setup, payloads, runs=1000):
-    """Helper to run e.g. estimator vs ground-truth on an ensemble of model-realizations"""
+    """Helper to run e.g. estimator vs ground-truth on an ensemble of model-realizations
+
+    Parameters
+    ----------
+    shared_setup : Environment or callable
+        Environment to reset for each run, or a callable returning a new
+        environment per run.
+    payloads : list of callables
+        Functions evaluated on each environment, e.g. an estimator and the
+        ground truth.
+    runs : int, optional (default: 1000)
+        Number of model realizations.
+    """
 
     results = np.zeros([len(payloads), runs])
     get_next = shared_setup
@@ -722,6 +742,9 @@ def _Fct_smoothed(fct, min_x, max_x, cf_delta=0.5, steps=100, smoothing_gaussian
                 / np.sqrt(2.0 * np.pi) / smoothing_gaussian_sigma_in_steps)
     if len(np.shape(result)) == 1:  # values = (samples)
         smoothed = np.convolve(result, gaussian, mode="valid")
+    elif len(np.shape(result)) == 2:  # vector values = (samples, components)
+        smoothed = np.column_stack([np.convolve(result[:, k], gaussian, mode="valid")
+                                    for k in range(np.shape(result)[1])])
     elif len(np.shape(result)) == 3:  # densities = (samples, categories, cf/te)
         smoothed = np.empty_like(
             result[3 * smoothing_gaussian_sigma_in_steps:1 - 3 * smoothing_gaussian_sigma_in_steps, :, :])
@@ -740,7 +763,19 @@ def PlotInfo(**va_arg_dict):
 
 
 def PlotAbsProbabilities(plt, target_var, data, labels):
-    """Helper to plot Effects on Categorical variables (typically set plt=your-pylot-module-name)"""
+    """Helper to plot Effects on Categorical variables (typically set plt=your-pyplot-module-name)
+
+    Parameters
+    ----------
+    plt : module
+        Plotting module, typically matplotlib.pyplot.
+    target_var : CategoricalVariable
+        The categorical effect variable.
+    data : array-like
+        Effects per category to plot.
+    labels : dict
+        Plot labels, including the key "title".
+    """
 
     fig = plt.figure(figsize=[12.0, 4.8], dpi=75.0, layout='constrained')
     fig.suptitle(labels["title"])
@@ -763,7 +798,19 @@ def PlotAbsProbabilities(plt, target_var, data, labels):
 
 
 def PlotChangeInProbabilities(plt, target_var, data, labels):
-    """Helper to plot Effects on Categorical variables (typically set plt=your-pylot-module-name)"""
+    """Helper to plot Effects on Categorical variables (typically set plt=your-pyplot-module-name)
+
+    Parameters
+    ----------
+    plt : module
+        Plotting module, typically matplotlib.pyplot.
+    target_var : CategoricalVariable
+        The categorical effect variable.
+    data : array-like
+        Effects per category to plot.
+    labels : dict
+        Plot labels, including the key "title".
+    """
 
     fig = plt.figure(figsize=[12.0, 4.8], dpi=75.0, layout='constrained')
     fig.suptitle(labels["title"])
@@ -818,7 +865,7 @@ def GroundTruth_NDE_auto(change_from, change_to, estimator, env, model):
     Returns
     -------
     NDE : If Y is categorical -> np.array( # categories Y, 2 )
-        The probabilities the categories of Y (after, before) changing the interventional value of X
+        The probabilities of the categories of Y (after, before) changing the interventional value of X
         as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
 
     NDE : If Y is continuous -> float
@@ -844,7 +891,7 @@ def GroundTruth_NDE(change_from, change_to, source, target, mediators, env, mode
         Effect source.
     target : VariableDescription
         Effect target.
-    mediators : *iterable* <VariableDesciption>
+    mediators : *iterable* <VariableDescription>
         Blocked mediators.
     env : Environment
         The environment used.
@@ -854,7 +901,7 @@ def GroundTruth_NDE(change_from, change_to, source, target, mediators, env, mode
     Returns
     -------
     NDE : If Y is categorical -> np.array( # categories Y, 2 )
-        The probabilities the categories of Y (after, before) changing the interventional value of X
+        The probabilities of the categories of Y (after, before) changing the interventional value of X
         as "seen" by Y from change_from to change_to, while keeping M as if X remained at change_from.
 
     NDE : If Y is continuous -> float
@@ -863,7 +910,7 @@ def GroundTruth_NDE(change_from, change_to, source, target, mediators, env, mode
     """
 
     if target.LagValue() != 0:
-        raise Exception("Do not use lagged targets, it is always possible to shift everything, so that the"
+        raise Exception("Do not use lagged targets, it is always possible to shift everything, so that the "
                         "effect is on an unlagged variable.")
 
     if model.is_timeseries:
@@ -905,7 +952,26 @@ def GroundTruth_NDE(change_from, change_to, source, target, mediators, env, mode
 
 def GroundTruth_NDE_fct_auto(x_min, x_max, estimator, env, model, cf_delta=0.5, normalize_by_delta=False,
                              grid_stepping=0.1):
-    """See GroundTruth_NDE_auto and NaturalEffects_GraphMediation.NDE_smoothed."""
+    """See GroundTruth_NDE_auto and NaturalEffects_GraphMediation.NDE_smoothed.
+
+    Parameters
+    ----------
+    x_min, x_max : float
+        Range of the grid of points x.
+    estimator : object
+        Mediation estimator from which source, target and blocked mediators
+        are taken.
+    env : Environment
+        Exogenous noise samples.
+    model : Model
+        Structural causal model.
+    cf_delta : float, optional (default: 0.5)
+        Size of the counterfactual change.
+    normalize_by_delta : bool, optional (default: False)
+        Normalize the effect by dividing by cf_delta.
+    grid_stepping : float, optional (default: 0.1)
+        Spacing of the grid of points x.
+    """
     source = estimator.Source
     target = estimator.Target
     blocked_mediators = estimator.BlockedMediators
@@ -914,13 +980,55 @@ def GroundTruth_NDE_fct_auto(x_min, x_max, estimator, env, model, cf_delta=0.5, 
 
 
 def GroundTruth_NDE_fct(source, target, mediators, env, model, list_of_points, cf_delta=0.5, normalize_by_delta=False):
-    """See GroundTruth_NDE and NaturalEffects_GraphMediation.NDE_smoothed."""
+    """See GroundTruth_NDE and NaturalEffects_GraphMediation.NDE_smoothed.
+
+    Parameters
+    ----------
+    source : VariableDescription
+        The cause variable X.
+    target : VariableDescription
+        The effect variable Y.
+    mediators : iterable of VariableDescription
+        The blocked mediators.
+    env : Environment
+        Exogenous noise samples.
+    model : Model
+        Structural causal model.
+    list_of_points : iterable of float
+        Points x at which the effect of changing X from x to x + cf_delta is
+        evaluated.
+    cf_delta : float, optional (default: 0.5)
+        Size of the counterfactual change.
+    normalize_by_delta : bool, optional (default: False)
+        Normalize the effect by dividing by cf_delta.
+    """
     return _Fct_on_grid(GroundTruth_NDE, list_of_points, cf_delta, normalize_by_delta,
                         source=source, target=target, mediators=mediators, env=env, model=model)
 
 
 def GroundTruth_NIE_fct(source, target, mediator, env, model, list_of_points, cf_delta=0.5, normalize_by_delta=False):
-    """See GroundTruth_NIE and NaturalEffects_StandardMediation.NIE_smoothed."""
+    """See GroundTruth_NIE and NaturalEffects_StandardMediationSetup.NIE_smoothed.
+
+    Parameters
+    ----------
+    source : VariableDescription
+        The cause variable X.
+    target : VariableDescription
+        The effect variable Y.
+    mediator : VariableDescription
+        The mediator.
+    env : Environment
+        Exogenous noise samples.
+    model : Model
+        Structural causal model.
+    list_of_points : iterable of float
+        Points x at which the effect of changing X from x to x + cf_delta is
+        evaluated.
+    cf_delta : float, optional (default: 0.5)
+        Size of the counterfactual change.
+    normalize_by_delta : bool, optional (default: False)
+        Normalize the effect by dividing by cf_delta.
+    """
     return _Fct_on_grid(GroundTruth_NIE, list_of_points, cf_delta, normalize_by_delta,
                         source=source, target=target, mediator=mediator, env=env, model=model)
 
@@ -933,14 +1041,14 @@ def GroundTruth_NIE(change_from, change_to, source, target, mediator, env, model
     Parameters
     ----------
     change_from : single value of same type as single sample for X (float, int, or bool)
-        Reference-value to which X is set by intervention in the world seen by the mediator.
+        Reference-value to which X is set by intervention in the world seen by the effect (directly).
     change_to : single value of same type as single sample for X (float, int, or bool)
-        Post-intervention-value to which X is set by intervention in the world seen by the effect (directly).
+        Post-intervention-value to which X is set by intervention in the world seen by the mediator.
     source : VariableDescription
         Effect source.
     target : VariableDescription
         Effect target.
-    mediator : VariableDesciption
+    mediator : VariableDescription
         Effect mediator.
     env : Environment
         The environment used.
@@ -950,7 +1058,7 @@ def GroundTruth_NIE(change_from, change_to, source, target, mediator, env, model
     Returns
     -------
     NIE : If Y is categorical -> np.array( # categories Y, 2 )
-        The probabilities the categories of Y (after, before) changing the interventional value of X
+        The probabilities of the categories of Y (after, before) changing the interventional value of X
         as "seen" by M from change_from to change_to, while keeping the value as (directly) seen by Y,
         as if X remained at change_from.
 
@@ -1008,12 +1116,55 @@ class DataHandler:
             self._indices[var] = idx
             idx += 1
 
+        # Variable descriptions per node (graph index). Without vector_vars
+        # these are the column variables; with vector_vars a node with
+        # several components is described by one multi-dimensional variable.
+        self._node_keys = self._keys
+        if self._from_dataframe and getattr(observables, 'has_vector_data', False):
+            self._node_keys = []
+            for node in range(observables.N):
+                components = observables.vector_vars[node]
+                if len(components) == 1:
+                    # own key: a column can belong to several nodes (lags)
+                    key = self._keys[components[0][0]].CopyInfo(
+                        name=str(observables.var_names[node]))
+                else:
+                    key = ContinuousVariable(name=str(observables.var_names[node]),
+                                             dimension=len(components))
+                self._node_keys.append(key)
+                self._indices[key] = node
+
+
+    def _components(self, idx, lag):
+        # Components (column, lag) of node (idx, lag); without vector_vars
+        # the node itself
+        vector_vars = getattr(self._dataframe, 'vector_vars', None)
+        if vector_vars is None or not getattr(self._dataframe, 'has_vector_data', False):
+            return [(idx, lag)]
+        return [(column, column_lag + lag) for (column, column_lag) in vector_vars[idx]]
 
     def GetIdFor(self, idx, lag, display_name):
-        # self._keys[idx] contains info (eg catgorical or continuous, 'original name') for variable idx, attach display name (eg Mediator)
+        # self._keys[idx] contains info (eg categorical or continuous, 'original name') for variable idx, attach display name (eg Mediator)
         # also add 'original name' eg 'temperature' in square brackets as well as lag
-        base_id =  self._keys[idx]
-        return base_id.CopyInfo(display_name + f"[{base_id.Info(detail=1)} at lag {lag}]")
+        components = self._components(idx, lag)
+        if len(components) > 1:
+            # Vector-valued node: used for the graph and for printing; the
+            # data are held per component (see GetComponentIds)
+            name = str(self._dataframe.var_names[idx])
+            return ContinuousVariable(display_name + f"[{name} at lag {lag}]",
+                                      dimension=len(components))
+        column, column_lag = components[0]
+        base_id = self._keys[column]
+        return base_id.CopyInfo(display_name + f"[{base_id.Info(detail=1)} at lag {column_lag}]")
+
+    def GetComponentIds(self, node_id, idx, lag, display_name):
+        # One id per component of node (idx, lag); a scalar node keeps its id
+        components = self._components(idx, lag)
+        if len(components) == 1:
+            return [node_id]
+        return [self._keys[column].CopyInfo(
+                    display_name + f"[{self._keys[column].Info(detail=1)} at lag {column_lag}]")
+                for (column, column_lag) in components]
     
     def RequirePreprocessingFor(self, var, info):
         if self.use_dataframe_for_preprocessing:            
@@ -1075,23 +1226,17 @@ class DataHandler:
                 raise Exception("Unknown Variable-Interpretation")
         data_preprocessed, xyz, data_type = self.DataFrame().construct_array(X=X, Y=Y, Z=Z, extraZ=M, **kwargs) # kw-args forwards eg tau-max
         self._data = {}
+        self._component_ids = {}
         i = 0
-        for x in X:
-            self._data[self.data_selection_virtual_ids[x]] = data_preprocessed[i]
-            assert xyz[i] == 0
-            i += 1
-        for y in Y:
-            self._data[self.data_selection_virtual_ids[y]] = data_preprocessed[i]
-            assert xyz[i] == 1
-            i += 1
-        for z in Z:
-            self._data[self.data_selection_virtual_ids[z]] = data_preprocessed[i]
-            assert xyz[i] == 2
-            i += 1
-        for m in M:
-            self._data[self.data_selection_virtual_ids[m]] = data_preprocessed[i]
-            assert xyz[i] == 3
-            i += 1
+        for nodes, xyz_value in [(X, 0), (Y, 1), (Z, 2), (M, 3)]:
+            for node in nodes:
+                node_id = self.data_selection_virtual_ids[node]
+                ids = self.GetComponentIds(node_id, node[0], node[1], self._info[node_id])
+                self._component_ids[node] = ids
+                for component_id in ids:
+                    self._data[component_id] = data_preprocessed[i]
+                    assert xyz[i] == xyz_value
+                    i += 1
         assert i == data_preprocessed.shape[0]
             
     def GetPreprocessed(self, vars, **kwargs):
@@ -1100,8 +1245,8 @@ class DataHandler:
         result = {}
         for var in vars:
             assert var in self.data_selection_virtual_ids
-            var_id = self.data_selection_virtual_ids[var]
-            result[var_id] = self._data[var_id]
+            for component_id in self._component_ids[var]:
+                result[component_id] = self._data[component_id]
         return list(result.keys()), result
             
 
@@ -1113,7 +1258,7 @@ class DataHandler:
         for idx, lag in vars:
             # assemble names for this variable-group, eg "Mediator5"
             the_name = name if len(vars) == 1 else name + str(i)
-            ids.append( self.GetIdFor(idx, lag, the_name) )
+            ids.extend(self.GetComponentIds(self.GetIdFor(idx, lag, the_name), idx, lag, the_name))
             i += 1
         data, xyz, data_type = self.DataFrame().construct_array(X=vars, Y=[], Z=[], **kwargs)
         assert data.shape[0] == len(ids)
@@ -1129,7 +1274,7 @@ class DataHandler:
             self.RequirePreprocessingFor(index, info)
             return self.data_selection_virtual_ids[index]
         else:
-            return self._keys[index[0]].Lag(-index[1])
+            return self._node_keys[index[0]].Lag(-index[1])
 
     def ReverseLookupMulti(self, index_set, info=None):
         return [self.ReverseLookupSingle(index, info) for index in index_set]
@@ -1155,22 +1300,40 @@ def VariablesFromDataframe(dataframe):
         # Require data-types to be constant
         first_elements = data_types[0, :]
         if not np.all(first_elements == data_types):
-            raise NotImplementedError("Natural Effect Framework currently only supports per variable"
-                                      "data-types, this dataframe contains variables with changing"
+            raise NotImplementedError("Natural Effect Framework currently only supports per variable "
+                                      "data-types, this dataframe contains variables with changing "
                                       "(over time) data-types.")
 
     result = {}  # var i will be in result.items()[i]
     data = dataframe.values[0]
+    column_names = _column_names(dataframe)
     node_count = np.shape(data)[1]
     for node in range(node_count):
         if data_types is None or data_types[0, node] == 0:
-            var = ContinuousVariable(name=str(dataframe.var_names[node]))
+            var = ContinuousVariable(name=column_names[node])
             result[var] = data[:, node]
         else:
             labels, transformed = np.unique(data[:, node], return_inverse=True)
-            var = CategoricalVariable(name=str(dataframe.var_names[node]), categories=labels)
+            var = CategoricalVariable(name=column_names[node], categories=labels)
             result[var] = transformed
     return result
+
+
+def _column_names(dataframe):
+    """Names of the data columns. Without vector_vars, columns are the
+    variables and have their names. With vector_vars, the k-th component of
+    variable j is named '<name of j>_k' (or '<name of j>' if j has only one
+    component)."""
+    n_columns = np.shape(dataframe.values[0])[1]
+    if not getattr(dataframe, 'has_vector_data', False):
+        return [str(dataframe.var_names[c]) for c in range(n_columns)]
+    names = {}
+    for var, components in dataframe.vector_vars.items():
+        for k, (column, _) in enumerate(components):
+            if column not in names:
+                name = str(dataframe.var_names[var])
+                names[column] = name if len(components) == 1 else "%s_%d" % (name, k)
+    return [names.get(c, str(c)) for c in range(n_columns)]
 
 
 def DataframeFromVariables(data_dict):

@@ -9,8 +9,73 @@ from tigramite.toymodels import structural_causal_processes as toys
 from tigramite.independence_tests.parcorr_mult import ParCorrMult
 from tigramite.independence_tests.oracle_conditional_independence import OracleCI
 
-from tigramite.toymodels.context_model import _shift_link_entries, ContextModel, _do_dummy_projection, _nb_latent_before
 import tigramite.data_processing as pp
+
+
+# ############ Ground truth of J-PCMCI+: dummy projection of the context
+# variables (moved here from the removed tigramite.toymodels.context_model)
+def _nb_latent_before(node, observed_context_indices, node_classification):
+    return len(
+        [el for el in range(node) if not (el in observed_context_indices or node_classification[el] == "system")])
+
+def _do_dummy_projection(links, node_classification, observed_context_indices, time_dummy_index, space_dummy_index):
+    """
+    Helper function to augment the true_parents by remove context-context links and adding dummy
+    (i.e. perform dummy projection)
+
+    links : dictionary
+        Ground truth links
+    node_classification : dictionary
+        Corresponds to ground truth links
+    """
+
+    # remove latent links, shift remaining, add dummy
+    augmented_links = {}
+    for node in node_classification.keys():
+        if node_classification[node] == "system":
+            keep_parents = []
+            for parent in links[node]:
+                if node_classification[parent[0][0]] == "system":
+                    keep_parents.append(parent)
+                elif node_classification[parent[0][0]] == "time_context":
+                    if parent[0][0] in observed_context_indices:
+                        keep_parents.append(((parent[0][0] - _nb_latent_before(parent[0][0], observed_context_indices,
+                                                                               node_classification),
+                                              parent[0][1]), parent[1], parent[2]))
+                    else:
+                        keep_parents.append(((time_dummy_index, 0), 1., "dummy"))
+                elif node_classification[parent[0][0]] == "space_context":
+                    if parent[0][0] in observed_context_indices:
+                        keep_parents.append(((parent[0][0] - _nb_latent_before(parent[0][0], observed_context_indices,
+                                                                               node_classification), parent[0][1]),
+                                             parent[1], parent[2]))
+                    else:
+                        keep_parents.append(((space_dummy_index, 0), 1., "dummy"))
+                augmented_links[node] = list(dict.fromkeys(keep_parents))
+
+        # remove all parents of context nodes
+        elif node_classification[node] == "time_context":
+            if node in observed_context_indices:
+                augmented_links[node - _nb_latent_before(node, observed_context_indices, node_classification)] = []
+        elif node_classification[node] == "space_context":
+            if node in observed_context_indices:
+                augmented_links[node - _nb_latent_before(node, observed_context_indices, node_classification)] = []
+
+    augmented_links[time_dummy_index] = []
+    augmented_links[space_dummy_index] = []
+    return augmented_links
+
+def _shift_link_entries(links, const):
+    """
+    Helper Function to shift keys and values of a link dictionary by an integer constant.
+    """
+    shifted_links = {}
+    for key in links.keys():
+        shifted_key = key + const
+        values = links[key]
+        shifted_values = [((item + const, lag), c, f) for ((item, lag), c, f) in values]
+        shifted_links[shifted_key] = shifted_values
+    return shifted_links
 
 
 # ############ Utils for model generation
@@ -230,10 +295,10 @@ def a_jpcmciplus(request):
     # Retrieve lags
     tau_min, tau_max = toys._get_minmax_lag(links)
     # Generate the data
-    contextmodel = ContextModel(links=links, node_classification=node_classification_gt, noises=noises,
-                                seed=seed_val)
-
-    data_ens, nonstationary = contextmodel.generate_data(nb_domains, T)
+    data_ens, nonstationary = toys.structural_causal_process_ensemble(
+        realizations=nb_domains, ensemble_seed=seed_val,
+        node_classification=node_classification_gt, links=links, T=T,
+        noises=noises)
     assert not nonstationary
 
     # decide which context variables should be latent, and which are observed
@@ -253,7 +318,7 @@ def a_jpcmciplus(request):
 
     # all system variables are also observed, thus we get the following observed data
     observed_indices = system_indices + observed_context_indices
-    data_observed = {key: data_ens[key][:, observed_indices] for key in data_ens}
+    data_observed = {key: data_ens[key][:, observed_indices] for key in range(nb_domains)}
 
     dummy_data_time = np.identity(T)
 
@@ -380,3 +445,28 @@ def test_jpcmciplus(a_run_jpcmciplus):
     graph, true_graph = a_run_jpcmciplus
     # Ensure they are the same
     np.testing.assert_equal(graph, true_graph)
+
+
+def test_jpcmciplus_pc_alpha_optimization(a_jpcmciplus):
+    """run_jpcmciplus with a list of pc_alpha values must optimize over
+    J-PCMCI+ itself (via PCMCIbase.run_optimize_alpha_of with
+    method='run_jpcmciplus') and reproduce the run at the selected alpha."""
+    dataframe, true_graph, links_coeffs, tau_min, tau_max, node_classification = a_jpcmciplus
+    alphas = [0.01, 0.05]
+    jpcmci = JPCMCIplus(dataframe=dataframe, cond_ind_test=ParCorrMult(),
+                        verbosity=0, node_classification=node_classification)
+    res_opt = jpcmci.run_jpcmciplus(tau_min=tau_min, tau_max=tau_max,
+                                    pc_alpha=alphas)
+    assert res_opt['optimal_alpha'] in alphas
+    res_single = jpcmci.run_jpcmciplus(tau_min=tau_min, tau_max=tau_max,
+                                       pc_alpha=res_opt['optimal_alpha'])
+    assert np.array_equal(res_opt['graph'], res_single['graph'])
+    # The dummy nodes are not scored: a time dummy has components that are
+    # constant after the cut-off, which gave a score of -inf for every
+    # pc_alpha, so that always the first value was selected.
+    res_score = jpcmci.run_optimize_alpha_of(
+        method='run_jpcmciplus', pc_alpha=alphas, tau_max=tau_max,
+        tau_min=tau_min, return_score=True)
+    assert np.isfinite(res_score['score'])
+    assert set(jpcmci._model_selection_nodes()).isdisjoint(
+        jpcmci.time_dummy + jpcmci.space_dummy)

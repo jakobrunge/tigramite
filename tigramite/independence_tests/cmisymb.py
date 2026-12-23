@@ -1,6 +1,6 @@
 """Tigramite causal discovery for time series."""
 
-# Author: Sagar Nagaraj Simha, Jakob Runge <jakob@jakob-runge.com>
+# Author: Sagar Nagaraj Simha, Jakob Runge
 #
 # License: GNU General Public License v3.0
 
@@ -10,9 +10,9 @@ import numpy as np
 from scipy.stats.contingency import crosstab
 # from joblib import Parallel, delayed
 # import dask
-from numba import jit
 
-from .independence_tests_base import CondIndTest
+from .independence_tests_base import (
+    CondIndTest, _information_criterion, _discrete_minus_two_loglik)
 
 class CMIsymb(CondIndTest):
     r"""Conditional mutual information test for discrete/categorical data.
@@ -31,10 +31,13 @@ class CMIsymb(CondIndTest):
 
     Notes
     -----
-    CMI and its estimator are given by
+    CMI is given by
 
     .. math:: I(X;Y|Z) &= \sum p(z)  \sum \sum  p(x,y|z) \log
-                \frac{ p(x,y |z)}{p(x|z)\cdot p(y |z)} \,dx dy dz
+                \frac{ p(x,y |z)}{p(x|z)\cdot p(y |z)}
+
+    and estimated by plugging in the relative frequencies of the
+    contingency table.
 
     Parameters
     ----------
@@ -68,7 +71,7 @@ class CMIsymb(CondIndTest):
                  sig_blocklength=1,
                  conf_blocklength=1,
                  **kwargs):
-        # Setup the member variables
+        # Set up the member variables
         self._measure = 'cmi_symb'
         self.two_sided = False
         self.residual_based = False
@@ -102,6 +105,11 @@ class CMIsymb(CondIndTest):
         xyz : array of ints
             XYZ identifier array of shape (dim,).
 
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
+
         Returns
         -------
         val : float
@@ -129,7 +137,7 @@ class CMIsymb(CondIndTest):
                 return gfunc[time]
             return np.vectorize(plogp_func)
 
-        # Dimensions are hist are (X, Y, Z^1, .... Z^dz)
+        # Dimensions of hist are (X, Y, Z^1, .... Z^dz)
         # plogp = _plogp_vector(T)
         # hxyz = (-(plogp(hist)).sum() + plogp(T)) / float(T)
         # hxz = (-(plogp(hist.sum(axis=1))).sum() + plogp(T)) / float(T)
@@ -151,7 +159,7 @@ class CMIsymb(CondIndTest):
                                  data_type=None):
         """Returns p-value for shuffle significance test.
 
-        Performes a local permutation test: x_i values are only permuted with
+        Performs a local permutation test: x_i values are only permuted with
         those x_j for which z_i = z_j. Samples are drawn without replacement
         as much as possible.
 
@@ -165,6 +173,15 @@ class CMIsymb(CondIndTest):
 
         value : number
             Value of test statistic for original (unshuffled) estimate.
+
+        return_null_dist : bool
+            Whether to additionally return the full null distribution along
+            with the p-value.
+
+        data_type : array-like
+            Binary data array of same shape as array which describes whether
+            individual samples in a variable (or all samples) are continuous
+            or discrete: 0s for continuous variables and 1s for discrete variables.
 
         Returns
         -------
@@ -215,7 +232,6 @@ class CMIsymb(CondIndTest):
             return pval, null_dist
         return pval
 
-    @jit(forceobj=True)
     def parallelize_shuffles(self, array, xyz, z_indices, x_indices, T, z_comb, neighbors, seed=None):
         # Generate random order in which to go through samples.
         # order = self.random_state.permutation(T).astype('int32')
@@ -223,9 +239,10 @@ class CMIsymb(CondIndTest):
         order = rng.permutation(T).astype('int32')
 
         restricted_permutation = np.zeros(T, dtype='int32')
-        # A global list of used indices across time samples and combinations.
-        # Since there are no repetitive (z) indices across combinations, a global list can be used.
-        used = np.array([], dtype='int32')
+        # A global mask of used indices across time samples and combinations.
+        # Since there are no repetitive (z) indices across combinations, a
+        # global mask can be used (O(1) membership instead of np.append/in).
+        used_mask = np.zeros(T, dtype=bool)
         for sample_index in order:
             # Get the index of the z combination for sample_index in z_comb
             z_choice_index = np.where((z_comb == array[z_indices, sample_index]).all(axis=1))[0][0]
@@ -237,12 +254,12 @@ class CMIsymb(CondIndTest):
             # Permuting indices
             m = 0
             use = neighbors_choices[m]
-            while ((use in used) and (m < len(neighbors_choices))):
+            while (used_mask[use] and (m < len(neighbors_choices) - 1)):
                 m += 1
                 use = neighbors_choices[m]
 
             restricted_permutation[sample_index] = use
-            used = np.append(used, use)
+            used_mask[use] = True
 
         array_shuffled = np.copy(array)
         for i in x_indices:
@@ -251,36 +268,44 @@ class CMIsymb(CondIndTest):
         return self.get_dependence_measure(array_shuffled,
                                                      xyz)
 
+    def get_model_selection_criterion(self, j, parents, tau_max=0, criterion='bic',
+                                      cut_off='2xtau_max'):
+        """Returns an information criterion of the discrete model of j.
 
-if __name__ == '__main__':
-    
-    import tigramite
-    from tigramite.data_processing import DataFrame
-    import tigramite.data_processing as pp
-    import numpy as np
-    # from dask.distributed import Client
+        Fits the conditional distribution of the discrete variable j given
+        its parents by relative frequencies and returns -2 log-likelihood
+        plus the penalty of the criterion, with (r - 1) q parameters (r
+        symbols of j, q joint symbols of the parents). Used to optimise
+        pc_alpha.
 
-    # client = dask.distributed.Client(processes=True)
-    seed = 42
-    random_state = np.random.default_rng(seed=seed)
-    cmi = CMIsymb(sig_samples=200, seed=seed)
+        Parameters
+        ----------
+        j : int
+            Index of target variable in data array.
 
-    T = 1000
-    dimz = 5
-    z = random_state.binomial(n=1, p=0.5, size=(T, dimz)).reshape(T, dimz)
-    x = np.empty(T).reshape(T, 1)
-    y = np.empty(T).reshape(T, 1)
-    for t in range(T):
-        val = z[t, 0].squeeze()
-        prob = 0.2+val*0.6
-        x[t] = random_state.choice([0,1], p=[prob, 1.-prob])
-        y[t] = random_state.choice([0,1, 2], p=[prob, (1.-prob)/2., (1.-prob)/2.])
+        parents : list
+            List of form [(0, -1), (3, -2), ...] containing parents.
 
-    print('start')
-    # print(client.dashboard_link)
-    # print(cmi.run_test_raw(x, y, z=None))
-    print(cmi.run_test_raw(x, y, z=z))
+        tau_max : int, optional (default: 0)
+            Maximum time lag. This may be used to make sure that estimates for
+            different lags in X, Z, all have the same sample size.
 
-    # client.close()
+        criterion : {'bic', 'aic', 'corrected_aic'}, optional (default: 'bic')
+            Information criterion: BIC, AIC or small-sample corrected AIC.
 
+        cut_off : {'2xtau_max', 'max_lag', 'tau_max', 'max_lag_or_tau_max'}
+            How many samples to cutoff at the beginning. See construct_array().
 
+        Returns
+        -------
+        score : float
+            Model score (lower is better).
+        """
+        array, xyz, _ = self._get_model_selection_array(j, parents, tau_max,
+                                                        cut_off)
+        T = array.shape[1]
+        y = array[np.where(xyz == 1)[0][0]]
+        z = array[xyz == 2].T
+        minus_two_loglik, n_params = _discrete_minus_two_loglik(
+            y, z, self.n_symbs)
+        return _information_criterion(minus_two_loglik, n_params, T, criterion)

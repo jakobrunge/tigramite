@@ -1,70 +1,47 @@
 """
 Install tigramite
 """
-from __future__ import print_function
-import pathlib
-import os
-from setuptools import setup, Extension
-from setuptools.command.build_ext import build_ext
-import json
-
-# Handle building against numpy headers before installing numpy
-class UseNumpyHeadersBuildExt(build_ext):
-    """
-    Subclassed build_ext command.
-    Allows for numpy to be imported after it is automatically installed.
-    This lets us use numpy.get_include() while listing numpy as a needed
-    dependency.
-    """
-
-    def run(self):
-        self.distribution.fetch_build_eggs(["numpy"])
-        # Import numpy here, only when headers are needed
-        import numpy
-
-        # Add numpy headers to include_dirs
-        self.include_dirs.append(numpy.get_include())
-        # Call original build_ext command
-        build_ext.run(self)
+from setuptools import setup
 
 with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
 
 # Define the minimal classes needed to install and run tigramite
-INSTALL_REQUIRES =  ["numpy>=1.18", "scipy>=1.10.0", "six"]
+INSTALL_REQUIRES =  ["numpy>=1.26", "scipy>=1.10.0", "six", "joblib>=1.2.0"]
 # Define all the possible extras needed
 EXTRAS_REQUIRE = {
     "all": [
         "scikit-learn>=1.2",  # Gaussian Process (GP) Regression
         "matplotlib>=3.7.0",  # plotting
         "seaborn>=0.12.2",    # plotting
-        "networkx>=3.0",      # plotting
-        "torch>=1.13.1",    # GPDC torch version
-        # "pytorch-cuda=11.7",  # CUDA version for pytorch  
+        "torch>=1.13.1",      # GPDC torch version
         "gpytorch>=1.9.1",    # GPDC gpytorch version
-        "dcor>=0.6",          # GPDC distance correlation version
-        "joblib>=1.2.0",      # CMIsymb shuffle parallelization and others
         "ortools>=9.2",       # RPCMCI
-        "numba>=0.58",        # CMIknn and CMIsymb and derived classes
     ]
 }
 
+# Graphical user interface (tigramite-gui). Optional: a plain
+# `pip install tigramite` does not install these.
+EXTRAS_REQUIRE["gui"] = ["streamlit>=1.55", "matplotlib>=3.7.0",
+                         "scikit-learn>=1.2", "pandas", "seaborn>=0.12.2"]
+
 # Define the packages needed for testing
-TESTS_REQUIRE = ["nose", "pytest", "networkx>=3.0", "scikit-learn>=1.2",
-                 "pytorch>=1.13.1", "gpytorch>=1.9.1", "dcor>=0.6"]
+TESTS_REQUIRE = ["pytest", "scikit-learn>=1.2",
+                 "torch>=1.13.1", "gpytorch>=1.9.1"]
 EXTRAS_REQUIRE["test"] = TESTS_REQUIRE
 # Define the extras needed for development
 EXTRAS_REQUIRE["dev"] = EXTRAS_REQUIRE["all"]
 
-# Use a custom build to handle numpy.include_dirs() when building
-CMDCLASS = {"build_ext": UseNumpyHeadersBuildExt}
-
 # Run the setup
 setup(
     name="tigramite",
-    version="5.2.10.1",
-    packages=["tigramite", "tigramite.independence_tests", "tigramite.toymodels"],
-    license="GNU General Public License v3.0",
+    version="6.0.0.0",
+    packages=["tigramite", "tigramite.independence_tests", "tigramite.toymodels",
+              "tigramite.further_methods", "tigramite.gldf", "tigramite.gldf.bridges",
+              "tigramite.gui"],
+    entry_points={"console_scripts": ["tigramite-gui = tigramite.gui.__main__:main"]},
+    license_expression="GPL-3.0-or-later",
+    license_files=["license.txt"],
     description="Tigramite causal inference for time series",
     author="Jakob Runge",
     author_email="jakob@jakob-runge.com",
@@ -72,20 +49,21 @@ setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     keywords="causal inference, causal discovery, prediction, time series",
-    cmdclass=CMDCLASS,
+    python_requires=">=3.10",
     install_requires=INSTALL_REQUIRES,
     extras_require=EXTRAS_REQUIRE,
-    test_suite="tests",
-    tests_require=TESTS_REQUIRE,
     classifiers=[
-        "Development Status :: 4 - Beta",
+        "Development Status :: 5 - Production/Stable",
         "Intended Audience :: Science/Research",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Scientific/Engineering :: Mathematics",
-        "License "
-        ":: OSI Approved "
-        ":: GNU General Public License v3 or later (GPLv3+)",
         "Programming Language :: Python",
+        "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
     ],
 )
 
