@@ -4,6 +4,7 @@
 sphinx>=7
 # docutils (pulled in by Sphinx) before 0.23.1 has a TeX injection in its
 # LaTeX writer (GHSA-c3cf-rq9c-2hg9); the docs are built as HTML only.
+# It needs Sphinx >= 9.2 and so Python >= 3.13 for the docs build.
 docutils>=0.23.1
 furo
 myst-nb

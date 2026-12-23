@@ -279,3 +279,17 @@ def test_rpcmci_warns_on_every_failed_run():
     # one per run, attributed to the calling code
     assert len(messages) == 2
     assert all(w.filename == __file__ for w in messages)
+
+
+def test_pc1_phase_single_without_link_assumptions():
+    """Issue #485: the default link_assumptions_j=None raised a TypeError."""
+    rng = np.random.default_rng(3)
+    data = rng.standard_normal((300, 3))
+    data[1:, 1] += 0.6 * data[:-1, 0]
+    pcmci = PCMCI(dataframe=pp.DataFrame(data), cond_ind_test=ParCorr())
+    single = pcmci._run_pc1_phase_single(1, tau_min=1, tau_max=2,
+                                         pc_alpha=0.05)
+    all_parents = pcmci.run_pc1_phase(tau_min=1, tau_max=2, pc_alpha=0.05)
+    assert single['parents'] == all_parents[1]
+    assert (0, -1) in single['parents']
+

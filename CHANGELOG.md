@@ -998,6 +998,9 @@ reviewed and tested by the maintainers, who are responsible for them.
   `run_test` does.
 - `ParCorr` returns nan for data with infinite values (warning TG102) with
   all supported SciPy versions; with older ones an error was raised.
+- `_run_pc1_phase_single` (before `_run_pc_stable_single`) raised a
+  `TypeError` with its default `link_assumptions_j=None` (issue #485). It
+  now tests all lagged links from `tau_min` to `tau_max`.
 - Meek rule R3 in the rule phase of PCMCI+, J-PCMCI+ and the PC algorithm
   (all `conflict_resolution` modes) was skipped only if the triples
   i_t o-o k_t --> j_t or i_t o-o l_t --> j_t were ambiguous; these are
@@ -1026,7 +1029,8 @@ reviewed and tested by the maintainers, who are responsible for them.
   error.
 - LPCMCI no longer modifies the `link_assumptions` dictionary passed to
   `run_lpcmci` (unspecified links were added to it as absent).
-- GPDCtorch CUDA out-of-memory: `checkpoint_kernel` removed from the
+- GPDCtorch CUDA out-of-memory (issue #308, as proposed in pull request
+  #501): `checkpoint_kernel` removed from the
   prediction context; the marginal log-likelihood is only evaluated when
   `return_likelihood=True`. After each GPU fit the model, likelihood and
   training tensors are released and the cyclic garbage collector is run,
@@ -1038,7 +1042,8 @@ reviewed and tested by the maintainers, who are responsible for them.
   `np.append` / linear membership tests, and no longer raises `IndexError`
   when all neighbours of a `z` combination are already used (the last
   neighbour is reused, as in CMIknn).
-- Deprecations: `ddof` in `np.corrcoef` calls, `np.Inf` -> `np.inf`,
+- Deprecations: `ddof` in `np.corrcoef` calls (pull requests #496 and
+  #502), `np.Inf` -> `np.inf`,
   `pyplot.get_cmap` -> `matplotlib.colormaps`.
 - `PCMCI.get_graph_from_pmatrix` ignored `link_assumptions`: the mask of
   absent links was applied with a no-op comparison (`==`) instead of an
@@ -1189,7 +1194,7 @@ reviewed and tested by the maintainers, who are responsible for them.
   independences too often, in some cases far too often. In numerical
   experiments with heteroskedastic data the false positive rate is now
   close to the nominal level.
-  - The weighted regression of X and Y on Z had no intercept, so a nonzero
+  - (Issue #505.) The weighted regression of X and Y on Z had no intercept, so a nonzero
     mean of X and Y stayed in the weighted residuals as weights times mean
     and correlated them. The regression now includes an intercept, also
     without conditions.

@@ -279,7 +279,8 @@ class PCalgEngine:
             requires graph[j,i,0] = '<--' and acyclicity must hold. If a link
             does not appear in the dictionary, it is assumed absent. That is,
             if link_assumptions is not None, then all links have to be specified
-            or the links are assumed absent.
+            or the links are assumed absent. If None, all lagged links from
+            tau_min to tau_max are tested.
         tau_min : int, optional (default: 1)
             Minimum time lag to test. Useful for variable selection in
             multi-step ahead predictions. Must be greater than zero.
@@ -322,6 +323,9 @@ class PCalgEngine:
         pval_max = dict()
         val_dict = dict()
         val_min = dict()
+        if link_assumptions_j is None:
+            link_assumptions_j = self._set_link_assumptions(
+                None, tau_min, tau_max, remove_contemp=True)[j]
         # Initialize the parents values from the selected links, copying to
         # ensure this initial argument is unchanged.
         parents = []
