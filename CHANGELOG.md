@@ -7,6 +7,12 @@
   devices, e.g. phones, the GUI seemed not to react. A message now appears
   before the computation starts. The time series are shown before the density
   plots, which take most of the time.
+- GUI, tab Causal effects: a graph can be drawn for the data of the tab Data
+  also after a run on other data; before, it kept the variables and the data
+  of the run. `tau_max` can be set to 0 for time series: the graph then has
+  only links at the same time, and its nodes are drawn on a circle. For the
+  fully connected graph, `tau_max` adds or drops all links of a lag. *Reset
+  graph* keeps the chosen `tau_max` of a drawn graph.
 
 ## 6.0.0.0 (2026-12)
 

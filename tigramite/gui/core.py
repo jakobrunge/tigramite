@@ -1536,7 +1536,7 @@ def complete_graph(N, tau_max):
     return graph
 
 
-def resize_graph(graph, tau_max):
+def resize_graph(graph, tau_max, complete=False):
     """The graph with a new largest lag.
 
     Parameters
@@ -1545,6 +1545,9 @@ def resize_graph(graph, tau_max):
         Graph.
     tau_max : int
         New largest lag.
+    complete : bool, optional (default: False)
+        For a graph that started fully connected: links at lags larger than
+        tau_max are dropped, and new lags get all links.
 
     Returns
     -------
@@ -1553,15 +1556,18 @@ def resize_graph(graph, tau_max):
     Raises
     ------
     ValueError
-        If links at lags larger than tau_max would be lost.
+        If links at lags larger than tau_max would be lost (not with
+        complete=True).
     """
     graph = np.asarray(graph)
-    if np.any(graph[:, :, tau_max + 1:] != ''):
+    if not complete and np.any(graph[:, :, tau_max + 1:] != ''):
         raise ValueError("The graph has links at lags larger than %d."
                          % tau_max)
     new = empty_graph(graph.shape[0], tau_max)
     k = min(graph.shape[2], tau_max + 1)
     new[:, :, :k] = graph[:, :, :k]
+    if complete:
+        new[:, :, k:] = '-->'
     return new
 
 

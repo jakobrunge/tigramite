@@ -354,6 +354,7 @@ def test_drawing_a_graph():
     assert core.resize_graph(graph, 4).shape == (3, 3, 5)
     with pytest.raises(ValueError, match='larger than 1'):
         core.resize_graph(graph, 1)
+    assert core.resize_graph(graph, 1, complete=True).shape == (3, 3, 2)
 
     # Layout: nodes, link copies at all times, arrow angles, bends.
     layout = core.graph_layout(graph, ['a', 'b', 'c'], X=[(1, 2)],
@@ -674,6 +675,94 @@ def test_app_draw_graph(app):
     state = app.session_state['tigramite']
     assert state['effects.graph'].shape == (4, 4, 5)
     assert state['effects.graph'][0, 1, 1] == '-->'
+
+
+def _draw_link(app, first, second):
+    """Two clicks on nodes (variable, lag), as the drawing callback does."""
+    from tigramite.gui import app as gui_app
+    state = app.session_state['tigramite']
+    for node in (first, second):
+        result = core.apply_click(state['effects.graph'], 'Add link', node,
+                                  state.get('effects.pending'))
+        state['effects.pending'] = result['pending']
+        if result['graph'] is not None:
+            gui_app._set_graph(state, result['graph'])
+    app.session_state['tigramite'] = state
+    app.run()
+    assert not app.exception and not app.error
+
+
+def test_app_draw_graph_without_lags(app):
+    """tau_max = 0 for time series: only links at the same time."""
+    app.number_input(key='effects.taumax').set_value(0).run()
+    assert not app.exception and not app.error
+    state = app.session_state['tigramite']
+    assert state.get('output') is None              # no causal discovery
+    assert state['effects.graph'].shape == (4, 4, 1)
+    assert 'effects.xlag' not in {n.key for n in app.number_input}
+    _draw_link(app, (0, 0), (1, 0))
+    _selectbox(app, 'Cause X').set_value('X0')
+    _selectbox(app, 'Effect Y (at time t)').set_value('X1')
+    app.button(key='effects.run').click().run()
+    assert not app.exception and not app.error
+    assert app.success[-1].value.startswith('Effect on X1 of changing X0(t) ')
+    # Reset removes the links and keeps tau_max
+    app.button(key='effects.reset').click().run()
+    graph = app.session_state['tigramite']['effects.graph']
+    assert graph.shape == (4, 4, 1) and not np.any(graph != '')
+    # and a larger tau_max is possible again.
+    app.number_input(key='effects.taumax').set_value(1).run()
+    assert not app.exception and not app.error
+    assert app.session_state['tigramite']['effects.graph'].shape == (4, 4, 2)
+
+
+def test_app_tau_max_of_the_fully_connected_graph(app):
+    _selectbox(app, 'Start from').set_value('complete').run()
+    for tau_max in (0, 3):
+        app.number_input(key='effects.taumax').set_value(tau_max).run()
+        assert not app.exception and not app.error
+        np.testing.assert_array_equal(
+            app.session_state['tigramite']['effects.graph'],
+            core.complete_graph(4, tau_max))
+
+
+def test_app_draw_graph_for_other_data_than_the_run(app):
+    """A drawn graph kept the variables and the data of the last run."""
+    app.button(key='run').click().run()
+    assert _selectbox(app, 'Start from').value == 0
+    next(m for m in app.multiselect if m.label == 'Variables to use'
+         ).set_value(['X1', 'X2', 'X3']).run()
+    assert not app.exception and not app.error
+    assert _selectbox(app, 'Start from').value == 'empty'
+    state = app.session_state['tigramite']
+    assert state['effects.graph'].shape[0] == 3
+    _draw_link(app, (0, 1), (1, 0))
+    _selectbox(app, 'Cause X').set_value('X1')
+    app.number_input(key='effects.xlag').set_value(1)
+    _selectbox(app, 'Effect Y (at time t)').set_value('X2')
+    app.button(key='effects.run').click().run()
+    assert not app.exception and not app.error
+    assert app.success[-1].value.startswith('Effect on X2 of changing X1(t-1)')
+    # The effect in the data of the variables X1 and X2
+    data = state['data']
+    slope = np.polyfit(data[:-1, 0], data[1:, 1], 1)[0]
+    assert float(app.success[-1].value.split(': ')[-1].split()[0].rstrip('.')
+                 ) == pytest.approx(slope, abs=0.02)
+    # The result of the run can still be chosen, with its variables
+    _selectbox(app, 'Start from').set_value(0).run()
+    assert not app.exception and not app.error
+    assert app.session_state['tigramite']['effects.graph'].shape[0] == 4
+
+
+def test_app_reset_graph_of_a_result(app):
+    app.number_input(key='method.PCMCI+.tau_max').set_value(2)
+    app.button(key='run').click().run()
+    app.number_input(key='effects.taumax').set_value(4).run()
+    app.button(key='effects.reset').click().run()
+    assert not app.exception and not app.error
+    state = app.session_state['tigramite']
+    np.testing.assert_array_equal(state['effects.graph'],
+                                  state['output']['graphs'][0]['graph'])
 
 
 def test_app_context_method_and_chooser(app):

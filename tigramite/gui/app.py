@@ -750,6 +750,7 @@ def method_tab(st, state):
     if st.button('Run', type='primary', key='run',
                  disabled=not ready or job is not None):
         state['job.run.config'] = config
+        state['job.run.data_id'] = state.get('data_id')
         state['job.run'] = _start_job(
             st, 'Running %s ...' % method_name, 'run_detached',
             (config, state['data'], state.get('mask')))
@@ -837,6 +838,7 @@ def _follow_run(st, state):
         if status == 'ok':
             state['output'] = value
             state['output_config'] = run_config
+            state['output_data_id'] = state.get('job.run.data_id')
             state['runs'] = state.get('runs', 0) + 1
             return ('success', 'Done. See the tab Results.')
         if value == 'stopped':
@@ -1043,6 +1045,20 @@ def _graph_clicked(key):
         _set_graph(state, result['graph'])
 
 
+def _reset_graph(state, start, source):
+    """Callback of 'Reset graph'. A drawn graph keeps the chosen tau_max,
+    the graph of a result gets its own."""
+    import streamlit as st
+
+    from tigramite.gui import core
+    if source in ('empty', 'complete'):
+        make = core.empty_graph if source == 'empty' else core.complete_graph
+        start = make(start.shape[0], state['effects.graph'].shape[2] - 1)
+    elif 'effects.taumax' in st.session_state:
+        st.session_state['effects.taumax'] = start.shape[2] - 1
+    _set_graph(state, start)
+
+
 def _clear_pending():
     import streamlit as st
     st.session_state['tigramite']['effects.pending'] = None
@@ -1072,36 +1088,51 @@ MODE_HELP = {
 def effects_tab(st, state):
     from tigramite.gui import core
     st.subheader('Causal effects')
-    st.write('Draw or edit the causal graph, choose the cause X and the '
-             'effect Y, and estimate the effect of an intervention on X on '
-             'Y. Start from a graph found in the tab Method, or from an '
-             'empty graph.')
+    st.write('Draw the causal graph, or edit a graph found in the tab '
+             'Method. Then choose the cause X and the effect Y, and estimate '
+             'the effect of an intervention on X on Y. A drawn graph needs '
+             'no causal discovery, only the data of the tab Data.')
     output = state.get('output')
-    if output:
-        var_names = list(state['output_config']['data']['var_names'])
-        graphs = output['graphs']
-        non_timeseries = state['output_config']['data'].get('non_timeseries')
-    elif state.get('data') is not None and state.get('data_cfg'):
-        var_names = list(state['data_cfg']['var_names'])
-        graphs = []
-        non_timeseries = state['data_cfg'].get('non_timeseries')
-    else:
-        st.info('Load data first (tab Data). Then run a method, or draw a '
-                'graph here.')
+    run_data = state['output_config']['data'] if output else None
+    has_data = state.get('data') is not None and state.get('data_cfg')
+    if not output and not has_data:
+        st.info('Load data first (tab Data). Then draw a graph here, or run '
+                'a method.')
         return _follow_effect(st, state)
     import pandas as pd
-    N = len(var_names)
-    options = [*range(len(graphs)), 'empty', 'complete']
+    graphs = output['graphs'] if output else []
+    # Drawn graphs are for the data of the tab Data, results for the data
+    # of the run. A result for the current data is the first choice.
+    own_data = state['data_cfg'] if has_data else run_data
+    current = bool(output) and (
+        not has_data or (state.get('output_data_id') == state.get('data_id')
+                         and list(run_data['var_names'])
+                         == list(own_data['var_names'])))
+    drawn_options = ['empty', 'complete']
+    options = ([*range(len(graphs)), *drawn_options] if current
+               else [*drawn_options, *range(len(graphs))])
     # Widgets whose options depend on the results or the data get new keys
     # when these change, so they start fresh (a new result is selected).
+    source = _narrow(st).selectbox(
+        'Start from', options, key='effects.source.' + _tag(
+            state.get('runs', 0), current, own_data['var_names']),
+        format_func=lambda k: {
+            'empty': 'empty graph (draw the links)',
+            'complete': 'fully connected graph (remove links)'}.get(k) or (
+                'result%s: %s' % ('' if current else ' for other data',
+                                  graphs[k]['title'])))
+    drawn = source in drawn_options
+    config_data = own_data if drawn else run_data
+    from_run = not drawn or not has_data
+    var_names = list(config_data['var_names'])
+    non_timeseries = config_data.get('non_timeseries')
+    N = len(var_names)
     wid = _tag(state.get('runs', 0), var_names)
     state['effects.wid'] = wid
     key_x, key_y = 'effects.x.' + wid, 'effects.y.' + wid
-    source = _narrow(st).selectbox(
-        'Start from', options, key='effects.source.' + wid,
-        format_func=lambda k: {'empty': 'empty graph',
-                               'complete': 'fully connected graph'}.get(
-            k) or 'result: %s' % graphs[k]['title'])
+    if drawn and has_data:
+        st.caption('Nodes: the %d variables of the tab Data. Choose them '
+                   'there under "Variables to use".' % N)
     if source == 'empty':
         start = core.empty_graph(N, 0 if non_timeseries else 2)
     elif source == 'complete':
@@ -1124,8 +1155,7 @@ def effects_tab(st, state):
     # What a link means: one choice per graph. The PAGs of the methods for
     # hidden confounders give MAGs after orientation (ancestral relations);
     # drawn graphs and the graphs of the other methods are DAGs or ADMGs.
-    pag = (source not in ('empty', 'complete')
-           and bool(graphs[source].get('pag')))
+    pag = not drawn and bool(graphs[source].get('pag'))
     semantics = st.radio(
         'Links mean', ['causal', 'ancestral'], horizontal=True,
         index=1 if pag else 0, key='effects.semantics.' + _tag(origin),
@@ -1167,12 +1197,17 @@ def effects_tab(st, state):
     used = [tau for tau in range(graph.shape[2])
             if np.any(graph[:, :, tau] != '')]
     tau_max = 0 if non_timeseries else cols[2].number_input(
-        'tau_max', min_value=max([1, *used]), max_value=20, step=1,
-        key='effects.taumax')
+        'tau_max', min_value=0 if source == 'complete' else max([0, *used]),
+        max_value=20, step=1, key='effects.taumax',
+        help='Largest lag in the graph. 0: only links at the same time, and '
+             'the nodes are drawn on a circle. It cannot be smaller than '
+             'the largest lag of a link in the graph, except for the fully '
+             'connected graph, where these links are dropped.')
     if tau_max != graph.shape[2] - 1:
-        _set_graph(state, core.resize_graph(graph, int(tau_max)))
-    if st.button('Reset graph', key='effects.reset'):
-        _set_graph(state, start)
+        _set_graph(state, core.resize_graph(graph, int(tau_max),
+                                            complete=source == 'complete'))
+    st.button('Reset graph', key='effects.reset', on_click=_reset_graph,
+              args=(state, start, source))
     st.caption(MODE_HELP[mode] + ' Red links are not oriented.')
     if state.get('effects.msg'):
         st.warning(state['effects.msg'])
@@ -1246,7 +1281,7 @@ def effects_tab(st, state):
     cols = st.columns(2)
     x_var = cols[0].selectbox('Cause X', var_names, index=default_x,
                               key=key_x)
-    x_lag = 0 if non_timeseries else cols[0].number_input(
+    x_lag = 0 if tau_max == 0 else cols[0].number_input(
         'Lag of X (t - lag)', 0, tau_max, min(1, tau_max), key='effects.xlag')
     y_var = cols[1].selectbox('Effect Y (at time t)', var_names,
                               index=default_y, key=key_y)
@@ -1260,7 +1295,7 @@ def effects_tab(st, state):
                            'direct causal links.')
     X = [(var_names.index(x_var), -int(x_lag))]
     Y = [(var_names.index(y_var), 0)]
-    nonlinear = _nonlinear_hint(state)
+    nonlinear = _nonlinear_hint(state, from_run)
     if nonlinear and 'linear' in method and 'nonparametric' not in method:
         st.warning('%s A linear estimator gives only a linear '
                    'approximation of the effect. The nearest neighbours '
@@ -1292,8 +1327,6 @@ def effects_tab(st, state):
     kind = ('wright' if method.startswith('Wright') else 'mediation'
             if method.startswith('natural') else 'adjustment')
     estimator = 'knn' if 'neighbours' in method else 'linear'
-    config_data = (state['output_config']['data'] if output
-                   else state['data_cfg'])
     y_discrete = Y[0][0] in (config_data.get('discrete') or [])
     if kind == 'adjustment' and 'other' in method:
         choices = (core.CLASSIFIERS + core.REGRESSORS if y_discrete
@@ -1338,7 +1371,7 @@ def effects_tab(st, state):
             'conf_lev': cols[2].selectbox(
                 'Confidence level', [0.9, 0.95, 0.99],
                 key='effects.conf_lev')}
-    dataframe = output['dataframe'] if output else _dataframe(state)
+    dataframe = output['dataframe'] if from_run else _dataframe(state)
     curve = None
     if kind != 'mediation':
         data_range = _value_range(dataframe, X[0][0]) or (min(x0, x1),
@@ -1376,8 +1409,8 @@ def effects_tab(st, state):
     if st.button('Estimate', type='primary', key='effects.run',
                  disabled=job is not None):
         state['job.effect.context'] = {
-            'x_label': x_var if non_timeseries else '%s(t-%d)' % (x_var,
-                                                                  x_lag),
+            'x_label': x_var if non_timeseries else '%s(t%s)' % (
+                x_var, '-%d' % x_lag if x_lag else ''),
             'x_var': x_var, 'y_var': y_var, 'x0': x0, 'x1': x1,
             'bootstrap': bootstrap, 'curve': curve, 'var_names': var_names,
             'semantics': semantics}
@@ -1468,10 +1501,11 @@ def _show_effect(st, summary, context):
 NONLINEAR_TESTS = ('GPDC', 'GPDCtorch', 'CMIknn', 'CMIknnMixed')
 
 
-def _nonlinear_hint(state):
-    """Why the data may be nonlinear (a sentence), or None."""
+def _nonlinear_hint(state, from_run=True):
+    """Why the data may be nonlinear (a sentence), or None. from_run: the
+    graph comes from the last run."""
     config = state.get('output_config') or {}
-    if state.get('output') and config.get('test') in NONLINEAR_TESTS:
+    if from_run and state.get('output') and config.get('test') in NONLINEAR_TESTS:
         return ('The graph was found with %s, a test for nonlinear '
                 'dependencies.' % config['test'])
     data_cfg = state.get('data_cfg') or {}
@@ -1638,7 +1672,8 @@ GUIDE = """
    results, figure).
 4. **Causal effects**: estimate an effect on the found graph, or on a graph
    you draw by clicking (starting from an empty or a fully connected
-   graph), with a scikit-learn model of your choice, optionally with a
+   graph of your variables; no causal discovery is needed). With `tau_max`
+   0 the graph has no lags. The effect is estimated with a scikit-learn model of your choice, optionally with a
    bootstrap confidence interval. A plot shows
    the estimated E[Y | do(X = x)] over the range of X.
 5. **Help me choose**: questions about your data and question; the answers
