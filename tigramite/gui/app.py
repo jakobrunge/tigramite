@@ -985,20 +985,33 @@ def graph_chart(layout):
     nodes['width'] = np.where(nodes['pending'], 4., 1.5)
     pick = alt.selection_point(name='pick', fields=['node'], on='click')
     layers.append(alt.Chart(nodes).mark_point(
-        size=784, filled=True, cursor='pointer').encode(
+        size=(2. * layout['radius'])**2, filled=True, cursor='pointer').encode(
         **xy(fill=alt.Fill('fill:N', scale=None),
              stroke=alt.Stroke('stroke:N', scale=None),
              strokeWidth=alt.StrokeWidth('width:Q', scale=None),
              tooltip=alt.Tooltip('name:N', title='node'))).add_params(pick))
     labels = pd.DataFrame(layout['labels'])
+    names = nodes.set_index('node')['name']
+    inside = labels[labels['node'].notna()]
+    if len(inside):
+        # These lie on the nodes: a click on the name also picks the node.
+        layers.append(alt.Chart(inside.assign(
+            name=inside['node'].map(names))).mark_text(
+            align='center', baseline='middle', color='#000000',
+            cursor='pointer').encode(
+            **xy(text='text:N', detail='node:N',
+                 size=alt.Size('fontsize:Q', scale=None),
+                 tooltip=alt.Tooltip('name:N', title='node'))))
+    labels = labels[labels['node'].isna()]
     for align in ('right', 'center', 'left'):
         layers.append(alt.Chart(labels[labels['align'] == align]).mark_text(
             align=align, baseline='middle', fontSize=13).encode(
             **xy(text='text:N')))
     # Fixed size without autosizing: one data unit is one pixel, so the
-    # arrow angles of the layout are right and clicks hit the nodes.
+    # arrow angles of the layout are right and clicks hit the nodes. White
+    # also in the dark theme, where black names and links cannot be seen.
     return alt.layer(*layers).properties(
-        width=width, height=height, padding=0,
+        width=width, height=height, padding=0, background='#ffffff',
         autosize=alt.AutoSizeParams(type='none')).configure_view(stroke=None)
 
 

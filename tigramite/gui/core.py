@@ -47,6 +47,7 @@ import copy
 import functools
 import importlib
 import io
+import threading
 
 import numpy as np
 
@@ -1414,10 +1415,20 @@ CLASSIFIERS = ['LogisticRegression()', 'KNeighborsClassifier(n_neighbors=10)',
                'GaussianProcessClassifier()']
 
 
+# The sessions of the GUI run in threads. all_estimators imports all modules
+# of scikit-learn, which can fail in two threads at the same time.
+_SKLEARN_LOCK = threading.Lock()
+
+
 @functools.lru_cache(maxsize=1)
-def _sklearn_estimators():
+def _all_sklearn_estimators():
     from sklearn.utils import all_estimators
     return dict(all_estimators(type_filter=['regressor', 'classifier']))
+
+
+def _sklearn_estimators():
+    with _SKLEARN_LOCK:
+        return _all_sklearn_estimators()
 
 
 def sklearn_model(text):
@@ -1701,7 +1712,9 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
 
     Rows are variables, columns are times t - tau_max, ..., t. Every link
     is drawn at all times where both ends are in the window; the copy that
-    ends at time t is marked 'main'. Coordinates are in pixels, y downwards.
+    ends at time t is marked 'main'. A graph without lags (tau_max = 0) of
+    more than two variables is drawn on a circle, with the names in the
+    nodes. Coordinates are in pixels, y downwards.
 
     Parameters
     ----------
@@ -1717,7 +1730,8 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
     pending : (index, lag), optional
         First node of a link being drawn.
     dx, dy, radius : float
-        Distances between columns and rows, and the node radius. By default
+        Distances between columns and rows, and the node radius (larger on
+        the circle if the names need it). By default
         dx shrinks with tau_max (from 110 to 50), so that the drawing fits
         on a phone screen up to tau_max = 4.
 
@@ -1725,8 +1739,9 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
     -------
     layout : dict
         'nodes' (with 'role' 'X', 'Y', 'Z' or '' and 'pending'), 'edges' (line
-        points), 'ends' (end marks), 'labels' (lists of dicts) and
-        'width', 'height'.
+        points), 'ends' (end marks), 'labels' (lists of dicts, with
+        'fontsize'; labels in a node have its 'node', the others None) and
+        'width', 'height', 'radius' (of the nodes).
     """
     graph = np.asarray(graph)
     N, _, taus = graph.shape
@@ -1739,9 +1754,18 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
     height = top + dy * (N - 1) + 60.
     circular = tau_max == 0 and N > 2
     if circular:
-        # Only time t (e.g. data without time order): nodes on a circle.
-        ring = max(70., 1.2 * dy * N / (2. * np.pi))
-        margin = 30. + 8. * max(len(name) for name in var_names)
+        # Only time t (e.g. data without time order): nodes on a circle,
+        # with the names in the nodes. The nodes grow with the longest name
+        # up to a radius of 32, then the font of a long name shrinks to 9.
+        # Longer names are cut, and the full name is beside the node. A
+        # character is about 0.6 font sizes wide.
+        longest = max(1, *(len(name) for name in var_names))
+        radius = min(32., max(18., radius, 0.6 * 13. * longest / 2. + 5.))
+        space = 2. * (radius - 5.) / 0.6
+        fits = int(space / 9.)
+        ring = max(70., 1.2 * dy * N / (2. * np.pi),
+                   (radius + 20.) / np.sin(np.pi / N))
+        margin = 30. + (8. * longest if longest > fits else 0.)
         center = np.array([margin + radius + ring,
                            top + radius + ring])
         width = 2. * (margin + radius + ring)
@@ -1769,20 +1793,31 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
     if circular:
         labels = []
         for i in range(N):
+            name, (x, y) = var_names[i], pos(i, 0)
+            labels.append({'x': x, 'y': y, 'align': 'center',
+                           'text': name if len(name) <= fits
+                           else name[:fits - 1] + '\u2026',
+                           'fontsize': min(13., max(9., space / max(
+                               len(name), 1))),
+                           'node': node_id(i, 0)})
+            if len(name) <= fits:
+                continue
             direction = np.array([np.sin(angles[i]), -np.cos(angles[i])])
             x, y = center + (ring + radius + 10.) * direction
             labels.append({'x': x, 'y': y + 6. * direction[1],
-                           'text': var_names[i],
+                           'text': name, 'node': None, 'fontsize': 13.,
                            'align': ('center' if abs(direction[0]) < 0.2
                                      else 'left' if direction[0] > 0
                                      else 'right')})
     else:
         labels = ([{'x': left - radius - 10, 'y': top + i * dy,
-                    'text': var_names[i], 'align': 'right'}
+                    'text': var_names[i], 'align': 'right',
+                    'node': None, 'fontsize': 13.}
                    for i in range(N)]
                   + [{'x': left + (tau_max - lag) * dx, 'y': height - 20,
                       'text': 't-%d' % lag if lag else 't',
-                      'align': 'center'} for lag in range(taus)])
+                      'align': 'center', 'node': None,
+                      'fontsize': 13.} for lag in range(taus)])
     centers = np.array([pos(i, lag) for i in range(N)
                         for lag in range(taus)])
     edges, ends = [], []
@@ -1843,7 +1878,7 @@ def graph_layout(graph, var_names, X=(), Y=(), pending=None, dx=None,
                                 'angle': float(np.degrees(np.arctan2(
                                     d[0], -d[1]))) % 360.})
     return {'nodes': nodes, 'edges': edges, 'ends': ends, 'labels': labels,
-            'width': width, 'height': height}
+            'width': width, 'height': height, 'radius': radius}
 
 
 def check_graph(graph, semantics='causal'):

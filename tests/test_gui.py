@@ -1281,6 +1281,68 @@ def test_layout_of_graph_without_lags_is_circular():
     assert not any(label['text'] == 't' for label in layout['labels'])
 
 
+def test_names_in_the_nodes_of_a_circular_graph():
+    """The names were beside the nodes, and black on black in dark mode."""
+    names = ['X0', 'Temp', 'Precipitation in mm', 'Pressure']
+    layout = core.graph_layout(core.empty_graph(4, 0), names)
+    nodes = {n['node']: n for n in layout['nodes']}
+    inside = [lab for lab in layout['labels'] if lab['node'] is not None]
+    assert len(inside) == 4
+    for i, label in enumerate(inside):
+        node = nodes[core.node_id(i, 0)]
+        assert (label['x'], label['y']) == (node['x'], node['y'])
+        assert (len(label['text']) * 0.6 * label['fontsize']
+                <= 2 * layout['radius'])
+    assert [lab['text'] for lab in inside if '\u2026' not in lab['text']] == [
+        'X0', 'Temp', 'Pressure']
+    # The full name is beside the node only where it was cut.
+    beside = [lab['text'] for lab in layout['labels'] if lab['node'] is None]
+    assert beside == ['Precipitation in mm']
+    # The nodes do not touch each other.
+    for N in (3, 12):
+        layout = core.graph_layout(core.empty_graph(N, 0), ['long name'] * N)
+        xy = np.array([[n['x'], n['y']] for n in layout['nodes']])
+        assert np.hypot(*(xy[1] - xy[0])) > 2 * layout['radius'] + 30
+    # With lags the names are at the rows, as before.
+    layout = core.graph_layout(core.empty_graph(4, 1), names)
+    assert all(lab['node'] is None for lab in layout['labels'])
+
+
+def test_sklearn_estimators_are_listed_once_with_threads(monkeypatch):
+    """Two sessions listed them at the same time, which could fail."""
+    import threading
+    import time
+    import sklearn.utils
+    calls = []
+
+    def slow(type_filter):
+        calls.append(1)
+        time.sleep(0.2)
+        return [('Model', int)]
+    monkeypatch.setattr(sklearn.utils, 'all_estimators', slow)
+    core._all_sklearn_estimators.cache_clear()
+    try:
+        threads = [threading.Thread(target=core._sklearn_estimators)
+                   for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(calls) == 1
+    finally:
+        core._all_sklearn_estimators.cache_clear()
+
+
+def test_drawn_graph_has_a_white_background():
+    pytest.importorskip('altair')
+    from tigramite.gui import app as gui_app
+    for tau_max in (0, 2):
+        layout = core.graph_layout(core.complete_graph(4, tau_max),
+                                   ['X0', 'X1', 'X2', 'X3'])
+        chart = gui_app.graph_chart(layout).to_dict()
+        assert chart['background'] == '#ffffff'
+
+
 def test_regime_pcmci_without_solution_raises_a_clear_error():
     pytest.importorskip('ortools')
     x = np.random.default_rng(0).standard_normal((100, 2))

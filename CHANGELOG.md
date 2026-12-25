@@ -13,6 +13,11 @@
   only links at the same time, and its nodes are drawn on a circle. For the
   fully connected graph, `tau_max` adds or drops all links of a lag. *Reset
   graph* keeps the chosen `tau_max` of a drawn graph.
+- GUI, tab Causal effects: in a graph without lags the names of the variables
+  are now in the nodes. All drawn graphs have a white background also in the
+  dark theme of the browser, where the names and links could not be seen.
+- GUI: opening the tab Causal effects in two sessions at the same time could
+  fail with a `KeyError` from the list of scikit-learn models.
 
 ## 6.0.0.0 (2026-12)
 
