@@ -387,6 +387,45 @@ def test_suggestions():
     assert suggestion['test'] in ('ParCorr', 'GPDC', 'CMIknn')
 
 
+@pytest.mark.parametrize("n_discrete, tests", [
+    (1, ['RegressionCI', 'CMIknnMixed']), (3, ['Gsquared', 'CMIsymb'])])
+def test_app_suggestion_for_discrete_variables(app, n_discrete, tests):
+    """The suggestion ignored which variables are discrete."""
+    app.selectbox(key='data.example').select('random').run()
+    for key, value in (('N', 3), ('L', 2), ('T', 300),
+                       ('discrete', n_discrete)):
+        app.number_input(key='data.random.' + key).set_value(value).run()
+    app.number_input(key='suggest.probe').set_value(3).run()
+    app.button(key='suggest.run').click().run()
+    assert not app.exception and not app.error
+    assert any(s.value.endswith('test: ' + ' or '.join(tests))
+               for s in app.success)
+    app.button(key='suggest.use.1').click().run()
+    assert not app.exception and not app.error
+    assert app.selectbox(key='test.name').value == tests[1]
+
+
+@pytest.mark.parametrize("method, n_discrete, params", [
+    ('PCMCI+', 1, {'tau_max': 1}), ('PCMCI+', 0, {'tau_max': 1}),
+    ('LPCMCI', 1, {'tau_max': 1}), ('PC algorithm', 1, {})])
+def test_cmiknn_mixed(method, n_discrete, params):
+    example = {'N': 3, 'L': 1, 'max_lag': 1 if params else 0, 'T': 100,
+               'n_discrete': n_discrete}
+    data, names = core.example_data('random', example)
+    config = config_for(method, test='CMIknnMixed', method_params=params)
+    config['test_params'] = {'sig_samples': 20, 'knn': 0.1}
+    config['data'].update({
+        'example': 'random', 'example_params': example, 'var_names': names,
+        'discrete': list(range(3 - n_discrete, 3)),
+        'non_timeseries': not params})
+    output = core.run(config, data)
+    assert 'CMIknnMixed(' in output['script']
+    assert output['graphs'][0]['graph'].shape[:2] == (3, 3)
+    marked = output['dataframe'].data_type[0]
+    assert marked[:, 3 - n_discrete:].all()
+    assert not marked[:, :3 - n_discrete].any()
+
+
 def test_suggestion_leaves_out_context_variables():
     # S is constant within each dataset, so it is dependent at every lag;
     # with it, the probe suggested the probe horizon.
@@ -428,6 +467,47 @@ def test_random_example():
     np.testing.assert_array_equal(namespace['data'], data)
     np.testing.assert_array_equal(namespace['results']['graph'],
                                   output['graphs'][0]['graph'])
+
+
+def test_random_example_without_lags():
+    params = {'N': 4, 'L': 5, 'max_lag': 0, 'T': 2000}
+    assert 'contemp_fraction=1.0' in core.example_code('random', params)
+    data, names, graph = core.example('random', params)
+    assert graph.shape == (4, 4, 1) and (graph == '-->').sum() == 5
+    for k in range(4):              # no autodependencies
+        assert abs(np.corrcoef(data[1:, k], data[:-1, k])[0, 1]) < 0.08
+    # PC finds the links of the independent samples.
+    config = config_for('PC algorithm', method_params={'pc_alpha': 0.001})
+    config['data'].update({'example': 'random', 'example_params': params,
+                           'var_names': names, 'non_timeseries': True})
+    output = core.run(config, data)
+    np.testing.assert_array_equal(output['graphs'][0]['graph'] != '',
+                                  graph != '')
+
+
+def test_app_random_example_without_lags(app):
+    app.selectbox(key='data.example').select('random').run()
+    app.number_input(key='data.random.L').set_value(15).run()
+    app.number_input(key='data.random.max_lag').set_value(0).run()
+    assert not app.exception and not app.error
+    # At most one contemporaneous link per pair of the five variables
+    assert app.number_input(key='data.random.L').value == 10
+    share = next(n for n in app.number_input
+                 if n.label == 'Share contemporaneous')
+    assert share.value == 1. and share.disabled
+    state = app.session_state['tigramite']
+    params = state['data_cfg']['example_params']
+    assert params['max_lag'] == 0 and params['contemp_fraction'] == 1.
+    assert core.example_true_graph('random', params).shape == (5, 5, 1)
+    app.checkbox(key='data.non_timeseries').check().run()
+    assert not app.exception and not app.error
+    assert app.session_state['tigramite']['effects.graph'].shape == (5, 5, 1)
+    # and back to lags
+    app.number_input(key='data.random.max_lag').set_value(2).run()
+    assert not app.exception and not app.error
+    share = next(n for n in app.number_input
+                 if n.label == 'Share contemporaneous')
+    assert not share.disabled
 
 
 def test_link_assumption_types():

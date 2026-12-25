@@ -16,6 +16,14 @@
 - GUI, tab Causal effects: in a graph without lags the names of the variables
   are now in the nodes. All drawn graphs have a white background also in the
   dark theme of the browser, where the names and links could not be seen.
+- GUI, random example: the largest lag can be 0. All links are then
+  contemporaneous and there are no autodependencies, so that the samples are
+  independent.
+- GUI: the tab Method is now called Discovery method.
+- GUI: the suggestions for `tau_max` and the test ignored which variables are
+  marked as discrete and could suggest a test for continuous data. They now
+  give RegressionCI or CMIknnMixed for mixed data, and Gsquared or CMIsymb for
+  discrete data.
 - GUI: opening the tab Causal effects in two sessions at the same time could
   fail with a `KeyError` from the list of scikit-learn models.
 

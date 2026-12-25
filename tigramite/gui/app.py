@@ -346,18 +346,31 @@ def random_example_form(st):
     cols = st.columns(4)
     N = int(cols[0].number_input('Variables', 2, 30, d['N'],
                                  key='data.random.N'))
+    max_lag = int(cols[2].number_input(
+        'Largest lag', 0, 10, d['max_lag'], key='data.random.max_lag',
+        help='0: all links are contemporaneous, without autodependencies. '
+             'The samples are then independent of each other.'))
+    # Contemporaneous links have no cycles: at most one per pair
+    most = N * (N - 1) // (1 if max_lag else 2)
+    if st.session_state.get('data.random.L', 0) > most:
+        st.session_state['data.random.L'] = most
     L = int(cols[1].number_input(
-        'Links between variables', 0, N * (N - 1), min(d['L'], N * (N - 1)),
-        key='data.random.L', help='Cross-links; each variable also depends '
-        'on its own past (lag 1).'))
-    max_lag = int(cols[2].number_input('Largest lag', 1, 10, d['max_lag'],
-                                       key='data.random.max_lag'))
+        'Links between variables', 0, most, min(d['L'], most),
+        key='data.random.L', help='Cross-links; with a largest lag above 0 '
+        'each variable also depends on its own past (lag 1).'))
     T = int(cols[3].number_input('Time steps', 50, 100000, d['T'], step=100,
                                  key='data.random.T'))
     cols = st.columns(4)
-    contemp = float(cols[0].number_input(
-        'Share contemporaneous', 0., 1., d['contemp_fraction'], step=0.1,
-        key='data.random.contemp', help='Share of the links at lag 0.'))
+    if max_lag:
+        contemp = float(cols[0].number_input(
+            'Share contemporaneous', 0., 1., d['contemp_fraction'], step=0.1,
+            key='data.random.contemp', help='Share of the links at lag 0.'))
+    else:
+        contemp = 1.
+        cols[0].number_input(
+            'Share contemporaneous', 0., 1., 1., disabled=True,
+            key='data.random.contemp_lag0',
+            help='With largest lag 0 all links are at lag 0.')
     dependencies = cols[1].selectbox(
         'Dependencies', ['linear', 'nonlinear', 'both'],
         key='data.random.dependencies')
@@ -368,6 +381,9 @@ def random_example_form(st):
              'terciles).'))
     seed = int(cols[3].number_input('Seed', 0, 10 ** 6, d['seed'],
                                     key='data.random.seed'))
+    if not max_lag:
+        st.caption('The samples are independent. You can tick "The samples '
+                   'have no time order" below to analyse them as such.')
     return {'N': N, 'L': L, 'max_lag': max_lag, 'contemp_fraction': contemp,
             'dependencies': dependencies, 'T': T, 'n_discrete': n_discrete,
             'seed': seed}
@@ -464,7 +480,7 @@ def suggestion_box(st, state):
                             key='suggest.probe')
     cfg = state['data_cfg']
     suggestion_id = _tag(state.get('data_id'), cfg.get('var_names'),
-                         cfg.get('missing_flag'))
+                         cfg.get('missing_flag'), cfg.get('discrete'))
     if st.button('Suggest', key='suggest.run'):
         state['suggest.pending'] = suggestion_id
     # (pending while the browser version shows that it starts)
@@ -472,7 +488,7 @@ def suggestion_box(st, state):
             st, state, 'suggest', 'Probing lags and tests'):
         state.pop('suggest.pending')
         try:
-            frame = _dataframe(state)
+            frame = _dataframe(state, data_type=True)
             with st.spinner('Probing lags and tests ...'):
                 state['suggestion'] = (suggestion_id,
                                        core.suggest(frame, int(probe)))
@@ -484,17 +500,22 @@ def suggestion_box(st, state):
         suggestion = None
     if suggestion:
         suggestion = suggestion[1]
+        tests = [suggestion['test']] + suggestion['alternatives']
         st.success('tau_max = %d, test: %s' % (suggestion['tau_max'],
-                                                suggestion['test']))
+                                                ' or '.join(tests)))
         for note in suggestion['notes']:
             st.caption(note)
-        def use_suggestion():
-            st.session_state['test.name'] = suggestion['test']
+        def use_suggestion(test):
+            st.session_state['test.name'] = test
             for name in _method_names():
                 st.session_state['method.%s.tau_max' % name] = \
                     suggestion['tau_max']
 
-        st.button('Use these', key='suggest.use', on_click=use_suggestion)
+        for k, test in enumerate(tests):
+            st.button('Use these' if len(tests) == 1 else
+                      'Use tau_max and %s' % test,
+                      key='suggest.use' + ('.%d' % k if k else ''),
+                      on_click=use_suggestion, args=(test,))
 
 
 def _method_names():
@@ -502,7 +523,7 @@ def _method_names():
     return registry.method_names()
 
 
-def _dataframe(state):
+def _dataframe(state, data_type=False):
     from tigramite import data_processing as pp
     cfg = state['data_cfg']
     data = state['data']
@@ -516,6 +537,15 @@ def _dataframe(state):
             missing = missing | (v == flag)
         return np.where(missing, core.MISSING_FLAG_FOR_NAN, v)
 
+    def types(v):
+        out = np.zeros(v.shape, dtype=int)
+        out[:, list(cfg['discrete'])] = 1
+        return out
+
+    marked = None
+    if data_type and cfg.get('discrete'):
+        marked = {m: types(v) for m, v in data.items()} if isinstance(
+            data, dict) else types(data)
     if isinstance(data, dict):
         data = {m: one_flag(v) for m, v in data.items()}
         mode = 'multiple'
@@ -524,12 +554,13 @@ def _dataframe(state):
         mode = 'single'
     return pp.DataFrame(data, var_names=cfg['var_names'],
                         missing_flag=core.MISSING_FLAG_FOR_NAN,
-                        analysis_mode=mode, mask=state.get('mask'))
+                        analysis_mode=mode, mask=state.get('mask'),
+                        data_type=marked)
 
 
 def method_tab(st, state):
     from tigramite.gui import core, registry
-    st.subheader('Method')
+    st.subheader('Discovery method')
     if state.get('data_cfg') is None:
         st.info('Load data first (tab Data).')
         return _follow_run(st, state)
@@ -884,7 +915,7 @@ def results_tab(st, state):
     st.subheader('Results')
     output = state.get('output')
     if not output:
-        st.info('Run a method first (tab Method).')
+        st.info('Run a method first (tab Discovery method).')
         return
     import matplotlib.pyplot as plt
     import pandas as pd
@@ -1600,7 +1631,7 @@ def _choose_use(item, settings):
             st.session_state['test.name'] = settings['test']
         if settings.get('gldf_method'):
             st.session_state['method.GLDF.method'] = settings['gldf_method']
-        state['used'] = 'Selected %s in the tab Method%s.' % (
+        state['used'] = 'Selected %s in the tab Discovery method%s.' % (
             item['method'], ' with the test %s' % settings['test']
             if settings.get('test') else '')
     else:
@@ -1677,10 +1708,11 @@ GUIDE = """
    .npz file with one array per dataset. Missing values are NaN, or a flag
    value such as 999; the methods leave out the samples that need a missing
    value (Regime-PCMCI does not support missing values). A mask file of the same shape marks values to leave
-   out; the tab Method sets for which variables it is used (`mask_type`).
+   out; the tab Discovery method sets for which variables it is used
+   (`mask_type`).
    You can choose which variables to use. The tab also suggests `tau_max`
    and the conditional independence test.
-2. **Method**: choose a causal discovery method and the test, then run it.
+2. **Discovery method**: choose a causal discovery method and the test, then run it.
 3. **Results**: the graph, the table of links, and downloads (script,
    results, figure).
 4. **Causal effects**: estimate an effect on the found graph, or on a graph
@@ -1711,8 +1743,8 @@ def main():
     with st.expander('Quick guide',
                      expanded=state.get('data_cfg') is None):
         st.markdown(GUIDE)
-    tabs = st.tabs(['Data', 'Method', 'Results', 'Causal effects',
-                    'Help me choose'])
+    tabs = st.tabs(['Data', 'Discovery method', 'Results',
+                    'Causal effects', 'Help me choose'])
     with tabs[0]:
         data_cfg = data_tab(st, state)
         if data_cfg is not None:

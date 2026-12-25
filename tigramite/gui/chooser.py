@@ -305,7 +305,8 @@ LEAVES = {
     'L_drift': {'kind': 'step', 'next': 'd_noise_time', 'items': [],
                 'facts': {'stationary': True},
                 'text': 'Remove slow drifts or trends first (anomalies, '
-                        'detrending) or use sliding windows (tab Method). '
+                        'detrending) or use sliding windows (tab '
+                        'Discovery method). '
                         'Then treat the data as stationary. If this does not '
                         'work: frameworks for nonstationarity, outside '
                         'tigramite.'},

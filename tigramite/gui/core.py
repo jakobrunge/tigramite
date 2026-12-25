@@ -160,12 +160,15 @@ def random_example_code(N=5, L=5, max_lag=2, contemp_fraction=0.3,
     A random stationary process from
     ``toys.generate_structural_causal_process`` with N variables and L
     cross-links with lags up to max_lag; contemp_fraction of the links are
-    contemporaneous. dependencies is 'linear', 'nonlinear' or 'both'. The
+    contemporaneous (all of them for max_lag = 0, which also has no
+    autodependencies). dependencies is 'linear', 'nonlinear' or 'both'. The
     last n_discrete variables are made discrete (three classes split at the
     terciles).
     """
     funcs = {'linear': ['linear'], 'nonlinear': ['nonlinear'],
              'both': ['linear', 'nonlinear']}[dependencies]
+    if max_lag == 0:
+        contemp_fraction = 1.
     lines = [
         "from tigramite.toymodels import structural_causal_processes as toys",
         "",
@@ -960,7 +963,9 @@ def suggest(dataframe, tau_max_probe=10):
     """Suggested tau_max and conditional independence test.
 
     Uses tigramite.autoconfig (probe_tau_max with ParCorr, then
-    choose_ci_test).
+    choose_ci_test). choose_ci_test is for continuous data: if data_type
+    marks discrete variables, the tests for discrete or mixed data are
+    suggested without screening the data.
 
     Parameters
     ----------
@@ -972,7 +977,8 @@ def suggest(dataframe, tau_max_probe=10):
     Returns
     -------
     suggestion : dict
-        'tau_max', 'test' (name), 'notes' (list of str) and 'lag_profile'.
+        'tau_max', 'test' (name), 'alternatives' (names of other tests),
+        'notes' (list of str) and 'lag_profile'.
     """
     from tigramite.autoconfig import choose_ci_test, probe_tau_max
     from tigramite.independence_tests.parcorr import ParCorr
@@ -989,11 +995,31 @@ def suggest(dataframe, tau_max_probe=10):
         dataframe = _without_variables(dataframe, constant)
     tau_max, diagnostics = probe_tau_max(dataframe, ParCorr(),
                                          tau_max_probe=tau_max_probe)
-    test, test_diagnostics = choose_ci_test(dataframe,
-                                            diagnostics['parents'], tau_max)
+    alternatives = []
+    discrete = [] if dataframe.data_type is None else [
+        k for k in range(dataframe.N)
+        if any(np.any(x[:, k]) for x in dataframe.data_type.values())]
+    if len(discrete) == dataframe.N:
+        test, alternatives = 'Gsquared', ['CMIsymb']
+        notes.append('All variables are discrete. Gsquared is fast; CMIsymb '
+                     'uses a permutation test, which is slower but does not '
+                     'rely on the asymptotic distribution.')
+    elif discrete:
+        test, alternatives = 'RegressionCI', ['CMIknnMixed']
+        notes.append('Discrete and continuous variables: RegressionCI is '
+                     'fast and assumes linear dependencies. CMIknnMixed also '
+                     'detects general nonlinear dependencies, but it is slow '
+                     'and needs more samples. The data were not checked for '
+                     'nonlinear dependencies.')
+    else:
+        ci_test, test_diagnostics = choose_ci_test(
+            dataframe, diagnostics['parents'], tau_max)
+        test = type(ci_test).__name__
+        notes += list(test_diagnostics.get('notes', []))
     return {'tau_max': int(tau_max),
-            'test': type(test).__name__,
-            'notes': notes + list(test_diagnostics.get('notes', [])),
+            'test': test,
+            'alternatives': alternatives,
+            'notes': notes,
             'lag_profile': diagnostics.get('lag_profile', {})}
 
 
