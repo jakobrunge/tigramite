@@ -386,8 +386,23 @@ class RPCMCI(PCMCI):
                         break  # from k-loop
 
 
-                    # Get residuals
+                    # Get residuals. The prediction model is fitted on
+                    # data standardized with regime k's own samples, so
+                    # these residuals are in units of regime k's standard
+                    # deviations. Convert them back to data units (the
+                    # target is row 1 of the transformed array, after the
+                    # dummy X row), otherwise the regime assignment below
+                    # compares residuals across regimes in different units
+                    # and a regime with a larger spread looks artificially
+                    # good (issue #508).
                     residuals[k, int(tau_max):, :] = original_data - predicted
+                    for target in range(self.N):
+                        transform = pred.fitted_model[target][
+                            'data_transform']
+                        if transform is not None and hasattr(
+                                transform, 'scale_'):
+                            residuals[k, int(tau_max):, target] *= \
+                                transform.scale_[1]
                     # print(np.abs(residuals[k, int(tau_max):, :]).mean(axis=0))
 
                 if error_flag:

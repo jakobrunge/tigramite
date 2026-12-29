@@ -265,7 +265,11 @@ def test_rpcmci_warns_on_every_failed_run():
     from tigramite.rpcmci import RPCMCI
     from tigramite.data_processing import DataFrame
     data = np.random.default_rng(0).standard_normal((30, 3))
-    model = RPCMCI(DataFrame(data))
+    # Pin the seed: with a random seed this configuration occasionally
+    # finishes an annealing without error (more often since residuals
+    # are compared in data units, #508), so it is not a reliably
+    # failing run unless the annealing seed is fixed.
+    model = RPCMCI(DataFrame(data), seed=0)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('default')
         for _ in range(2):
@@ -279,6 +283,36 @@ def test_rpcmci_warns_on_every_failed_run():
     # one per run, attributed to the calling code
     assert len(messages) == 2
     assert all(w.filename == __file__ for w in messages)
+
+
+def test_rpcmci_residuals_compared_in_data_units():
+    """Issue #508: RPCMCI compared the regimes' residuals in units of
+    each regime's own standard deviations, so the regime in which a
+    variable has the larger spread attracted time steps of the other
+    regime. Here x is AR(1) with coefficient 0.8 in the first half and
+    0.1 in the second (same innovation variance, so x's spread differs
+    between regimes); the recovered regimes must match the true ones.
+    Before the fix this recovered only ~53% of time steps correctly."""
+    pytest.importorskip('ortools')
+    from tigramite.rpcmci import RPCMCI
+    from tigramite.data_processing import DataFrame
+    rng = np.random.default_rng(0)
+    T = 400
+    x = np.zeros(T)
+    eps = rng.standard_normal(T)
+    coef = np.where(np.arange(T) < T // 2, 0.8, 0.1)
+    for t in range(1, T):
+        x[t] = coef[t] * x[t - 1] + eps[t]
+    data = np.column_stack([x, rng.standard_normal(T)])
+    model = RPCMCI(DataFrame(data), seed=0)
+    results = model.run_rpcmci(
+        num_regimes=2, max_transitions=4, num_iterations=10,
+        max_anneal=3, tau_min=1, tau_max=1, n_jobs=1)
+    assert results is not None
+    truth = (np.arange(T) >= T // 2).astype(int)
+    pred = results['regimes'].argmax(axis=0)
+    accuracy = max((pred == truth).mean(), (pred != truth).mean())
+    assert accuracy > 0.9
 
 
 def test_pc1_phase_single_without_link_assumptions():
